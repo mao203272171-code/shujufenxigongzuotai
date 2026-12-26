@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.generated/
+app.db
+app.db-shm
+app.db-wal
+.env
+.env.*
+config/holdings.json
+*.tsbuildinfo*
+audits/

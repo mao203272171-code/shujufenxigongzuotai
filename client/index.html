@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="classic">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- Apply the saved colour theme （经典/深色） before first paint so
+         a reload never flashes the other palette. Default is 经典
+         (owner 2026-12-24); the storage key moved to v2 so a stale
+         pre-default 深色 choice under the old key is overridden
+         once, while any manual switch from now on persists in v2. -->
+    <script>
+      try {
+        var t = window.localStorage.getItem("console-theme-v2");
+        if (t === "dark") {
+          document.documentElement.dataset.theme = "dark";
+          document.documentElement.style.background = "#0a0e13";
+        } else {
+          document.documentElement.dataset.theme = "classic";
+          document.documentElement.style.background = "#f6f4ee";
+        }
+      } catch (e) {
+        document.documentElement.dataset.theme = "classic";
+        document.documentElement.style.background = "#f6f4ee";
+      }
+    </script>
+    <!-- Empty inline icon: stops the browser fetching /favicon.ico, which
+         lives outside the space's routes and fails auth. -->
+    <link rel="icon" href="data:," />
+    <title>数据分析管控台</title>
+    <script src="./src/main.tsx" type="module"></script>
+  </head>
+  <body>
+    <div
+      data-generated-space-root=""
+      data-generated-space-slug="shu-ju-fen-xi-guan-kong-tai"
+    ></div>
+  </body>
+</html>

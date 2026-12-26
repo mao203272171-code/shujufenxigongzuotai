@@ -1,0 +1,666 @@
+/* Dual colour themes (2026-12-23, owner request): the layout,
+   typography and motion are one design system; only the palette
+   swaps via [data-theme] on <html>.
+   - "dark"            深色： deep charcoal + champagne gold.
+   - default / "classic" 经典 (owner default since 2026-12-24):
+     the console's original palette before the dark rework — warm
+     cream ground, brick-red accent, dark-slate chips (values
+     lifted from the pre-v8 theme.css; --gold darkened one step to
+     #8a6d1c, a value the original code already used, so small gold
+     text clears AA on cream).
+   The choice persists in localStorage ("console-theme-v2", bumped
+   so a pre-default 深色 choice is overridden once); an inline
+   script in index.html applies it before first paint. No external
+   web fonts — system sans everywhere.
+   Workbench 涨跌红绿 (2026-12-24, owner picked scheme A
+   朱砂+翡翠， scoped to the workbench tab only): .wb1 overrides
+   --up/--down — classic 涨 #c8432b / 跌 #12805c, dark 涨 #ff7a5c /
+   跌 #2fd39b. The other tabs keep the console red/green above. */
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #0a0e13;
+  --bg-raise: #0e141c;
+  --bg-top: #0c1118;
+  --bg-glow: rgb(201 168 106 / 0.055);
+  --surface: #121922;
+  --surface-2: #182231;
+  --surface-3: #223146;
+  --card-grad-a: #141d29;
+  --pop-bg: #141d29;
+  --text: #f2efe8;
+  --dim: #9aa5b5;
+  --faint: #67738a;
+  --border: #212e40;
+  --border-soft: #1a2534;
+  --accent: #c9a86a;
+  --accent-strong: #dcbf8a;
+  --on-accent: #1a1305;
+  --accent-glow: rgb(201 168 106 / 0.7);
+  --radius: 16px;
+  --shadow-card:
+    inset 0 1px 0 rgb(255 255 255 / 0.045),
+    0 16px 36px -20px rgb(0 0 0 / 0.65);
+  --shadow-pop:
+    inset 0 1px 0 rgb(255 255 255 / 0.06),
+    0 24px 56px -16px rgb(0 0 0 / 0.75);
+  --shadow-header: 0 12px 32px -20px rgb(0 0 0 / 0.8);
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+  --up: #f06055;
+  --down: #33b57c;
+  --gold: #c9a86a;
+  /* Selector chips: unselected is a quiet raised slate, selected is
+     champagne gold with dark text — one chip language site-wide. */
+  --chip-bg: #182231;
+  --chip-text: #c3ccd9;
+  /* Overlay veils / inset panels / inputs, themed so inner panels
+     read as raised in dark and gently recessed in classic instead
+     of hard-coded white/black alpha. */
+  --veil: rgb(255 255 255 / 0.04);
+  --veil-strong: rgb(255 255 255 / 0.07);
+  --inset: rgb(0 0 0 / 0.22);
+  --input-bg: rgb(0 0 0 / 0.25);
+  --track: rgb(0 0 0 / 0.35);
+  --skeleton-hi: #1b2737;
+}
+
+:root[data-theme="classic"] {
+  color-scheme: light;
+  --bg: #f6f4ee;
+  --bg-raise: #efeadd;
+  --bg-top: #faf7ef;
+  --bg-glow: rgb(176 58 46 / 0.045);
+  --surface: #fffdf8;
+  --surface-2: #efeadd;
+  --surface-3: #e7dfcd;
+  --card-grad-a: #fffdf8;
+  --pop-bg: #fffdf8;
+  --text: #16232c;
+  --dim: #6f6a5e;
+  --faint: #7d7767;
+  --border: #e3ddcf;
+  --border-soft: #eae4d4;
+  --accent: #b03a2e;
+  --accent-strong: #962e24;
+  --on-accent: #fff8f2;
+  --accent-glow: rgb(176 58 46 / 0.45);
+  --shadow-card:
+    0 1px 2px rgb(22 35 44 / 0.05),
+    0 6px 16px -8px rgb(22 35 44 / 0.12);
+  --shadow-pop:
+    0 4px 12px rgb(22 35 44 / 0.08),
+    0 24px 48px -16px rgb(22 35 44 / 0.28);
+  --shadow-header: 0 10px 28px -18px rgb(22 35 44 / 0.3);
+  --up: #c0392b;
+  --down: #1e7d4f;
+  --gold: #8a6d1c;
+  /* Original chip language: dark slate chip, light text; the
+     selected chip is the brick-red accent with light text. */
+  --chip-bg: #1c2d38;
+  --chip-text: #ece9df;
+  --veil: rgb(22 35 44 / 0.045);
+  --veil-strong: rgb(22 35 44 / 0.08);
+  --inset: rgb(22 35 44 / 0.045);
+  --input-bg: #fffdf8;
+  --track: rgb(22 35 44 / 0.14);
+  --skeleton-hi: #f1ebdb;
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+/* Smooth palette cross-fade, only while switching (JS adds the
+   class for ~400ms) so everyday hover transitions stay untouched. */
+html.theme-anim body,
+html.theme-anim body * {
+  transition:
+    background-color 340ms ease,
+    border-color 340ms ease,
+    color 340ms ease,
+    fill 340ms ease,
+    stroke 340ms ease,
+    box-shadow 340ms ease !important;
+}
+
+/* Horizontally scrolling chip rows (module nav) without a visible bar. */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Display stack kept for legacy headings: locally installed CJK serif
+   when present, no download ever. The workbench itself uses sans. */
+.font-serif-sc {
+  font-family: "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "STSong", "STSongti-SC-Bold", "SimSun", "NSimSun", "FangSong", serif;
+}
+
+@layer base {
+  body {
+    background:
+      radial-gradient(1100px 480px at 50% -180px, var(--bg-glow), transparent 65%),
+      linear-gradient(180deg, var(--bg-top) 0, var(--bg) 320px);
+    background-color: var(--bg);
+    color: var(--text);
+    font-family:
+      -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
+      "Source Han Sans SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    /* Trading-terminal numerals: every digit the same width. */
+    font-variant-numeric: tabular-nums;
+  }
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+  @media (max-width: 639px) {
+    button:not(.absolute), [role="button"]:not(.absolute), select, summary, input:not([type="checkbox"], [type="radio"]) {
+      min-height: 44px;
+    }
+  }
+  :focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+    outline-offset: 2px;
+  }
+  input::placeholder {
+    color: var(--faint);
+  }
+  select option {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+}
+
+/* ---- Premium surface language shared by the workbench ---- */
+.wb-card {
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: linear-gradient(165deg, var(--card-grad-a) 0%, var(--surface) 55%);
+  box-shadow: var(--shadow-card);
+}
+.wb-card-hover {
+  transition: border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
+}
+@media (hover: hover) {
+  .wb-card-hover:hover {
+    border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-pop);
+  }
+}
+
+/* Live price tick flash: a brief directional tint when a polled
+   quote actually moves. The 100% frame omits color on purpose:
+   the missing keyframe is built from the element's own colour,
+   so the flash settles back into the headline's 涨跌 colour
+   （红涨绿跌 / 平盘中性， 2026-12-24) instead of snapping to
+   --text first. */
+@keyframes wb-flash-up {
+  0% { color: var(--up); text-shadow: 0 0 14px color-mix(in srgb, var(--up) 55%, transparent); }
+  100% { text-shadow: none; }
+}
+@keyframes wb-flash-down {
+  0% { color: var(--down); text-shadow: 0 0 14px color-mix(in srgb, var(--down) 55%, transparent); }
+  100% { text-shadow: none; }
+}
+.wb-flash-up { animation: wb-flash-up 900ms ease-out; }
+.wb-flash-down { animation: wb-flash-down 900ms ease-out; }
+
+/* Skeleton shimmer (first visit only; later opens paint the seed). */
+@keyframes wb-shimmer {
+  0% { background-position: -420px 0; }
+  100% { background-position: 420px 0; }
+}
+.wb-skeleton {
+  background:
+    linear-gradient(100deg, var(--surface) 40%, var(--skeleton-hi) 50%, var(--surface) 60%);
+  background-size: 840px 100%;
+  animation: wb-shimmer 1.5s ease-in-out infinite;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+}
+
+/* Gentle section entrance, staggered by inline animation-delay. */
+@keyframes wb-rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.wb-rise { animation: wb-rise 480ms cubic-bezier(0.22, 0.8, 0.3, 1) both; }
+
+/* Pool-card drag: lift-in for the floating clone, and no hover
+   lift on grid cards while dragging (it would fight the FLIP
+   transforms that slide cards between slots). */
+@keyframes wb-lift {
+  from { transform: scale(1) rotate(0deg); }
+  to { transform: scale(1.045) rotate(-0.5deg); }
+}
+.wb-drag-lift { animation: wb-lift 200ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.wb-dragging .wb-card-hover:hover {
+  transform: none;
+  box-shadow: var(--shadow-card);
+}
+
+/* ---- UI 测试版一 design language, scoped to the workbench tab
+   (2026-12-24, owner: 按测试版一改交易台界面，别的先不动） ----
+   Deep navy + champagne gold hairlines (dark) / warm cream +
+   brick red (classic), serif section titles, mono numerals,
+   gradient hairline borders on primary surfaces, pointer
+   flashlight glow. Tokens override the semantic set inside .wb1
+   only, so every other tab keeps the console palette untouched.
+   No external fonts: local serif/mono stacks stand in for the
+   test build's Noto Serif SC / IBM Plex Mono downloads. */
+.wb1 {
+  --wb1-bg: #080d17;
+  --wb1-bg2: #0b1220;
+  --wb1-ticker-bg: rgb(13 21 36 / 0.72);
+  --surface: #101a2c;
+  --surface-2: #0d1524;
+  --surface-3: #14213a;
+  --card-grad-a: #101a2c;
+  --pop-bg: #101a2c;
+  --text: #eef2f8;
+  --dim: #a7b3c6;
+  --faint: #6b7a90;
+  --border: rgb(201 168 106 / 0.22);
+  --border-soft: rgb(167 179 198 / 0.14);
+  --accent: #c9a86a;
+  --accent-strong: #e3c88f;
+  --on-accent: #14100a;
+  --accent-glow: rgb(227 200 143 / 0.35);
+  --radius: 20px;
+  --shadow-card: 0 18px 44px rgb(0 0 0 / 0.45);
+  --shadow-pop: 0 24px 56px rgb(0 0 0 / 0.55);
+  --up: #ff7a5c;
+  --down: #2fd39b;
+  --gold: #c9a86a;
+  --chip-bg: rgb(167 179 198 / 0.1);
+  --chip-text: #a7b3c6;
+  --veil: rgb(167 179 198 / 0.08);
+  --veil-strong: rgb(167 179 198 / 0.13);
+  --inset: rgb(0 0 0 / 0.25);
+  --input-bg: #0d1524;
+  --track: rgb(167 179 198 / 0.14);
+  --skeleton-hi: #14213a;
+  --wb1-line: rgb(201 168 106 / 0.22);
+  --wb1-gold-hi: #e3c88f;
+  --wb1-glow: rgb(227 200 143 / 0.1);
+  --wb1-flash: rgb(227 200 143 / 0.13);
+  --wb1-gb-a: rgb(255 255 255 / 0.28);
+  --wb1-gb-b: rgb(201 168 106 / 0.38);
+  --wb1-gb-c: rgb(255 255 255 / 0.05);
+  --wb1-card-shadow: 0 10px 28px rgb(0 0 0 / 0.16);
+  --wb1-ease: cubic-bezier(0.22, 0.9, 0.28, 1);
+  /* 指数温度四卡 (2026-12-25, synced from the daily-market email):
+     deep-navy title strip in both themes, orange 10年分位， purple
+     参考本轮回撤， blue 分位 bars — email semantics, tuned per theme
+     for contrast on the card surface. */
+  --idx-strip-bg: #0d2138;
+  --idx-strip-text: #f2f6fc;
+  --idx-strip-dim: #93a7c2;
+  --idx-orange: #f59e4c;
+  --idx-purple: #b79aff;
+  --idx-blue: #5b93ff;
+}
+:root[data-theme="classic"] .wb1 {
+  --wb1-bg: #f3eee3;
+  --wb1-bg2: #efe7d6;
+  --wb1-ticker-bg: rgb(251 247 236 / 0.78);
+  --surface: #fbf7ec;
+  --surface-2: #f6efdd;
+  --surface-3: #fffdf6;
+  --card-grad-a: #fbf7ec;
+  --pop-bg: #fbf7ec;
+  --text: #2c2117;
+  --dim: #6d5c48;
+  --faint: #9a8871;
+  --border: rgb(154 106 54 / 0.3);
+  --border-soft: rgb(109 92 72 / 0.18);
+  --accent: #b03a2e;
+  --accent-strong: #962e24;
+  --on-accent: #fff7ee;
+  --accent-glow: rgb(176 58 46 / 0.3);
+  --shadow-card: 0 16px 36px rgb(94 66 32 / 0.16);
+  --shadow-pop: 0 24px 48px rgb(94 66 32 / 0.24);
+  --up: #c8432b;
+  --down: #12805c;
+  --gold: #9a6a36;
+  --chip-bg: rgb(109 92 72 / 0.1);
+  --chip-text: #6d5c48;
+  --veil: rgb(109 92 72 / 0.08);
+  --veil-strong: rgb(109 92 72 / 0.13);
+  --inset: rgb(109 92 72 / 0.07);
+  --input-bg: #f6efdd;
+  --track: rgb(109 92 72 / 0.16);
+  --skeleton-hi: #f1e8d2;
+  --wb1-line: rgb(154 106 54 / 0.3);
+  --wb1-gold-hi: #7c5226;
+  --wb1-glow: rgb(176 58 46 / 0.07);
+  --wb1-flash: rgb(176 58 46 / 0.09);
+  --wb1-gb-a: rgb(255 255 255 / 0.85);
+  --wb1-gb-b: rgb(154 106 54 / 0.45);
+  --wb1-gb-c: rgb(154 106 54 / 0.12);
+  --wb1-card-shadow: 0 10px 28px rgb(94 66 32 / 0.12);
+  --idx-strip-bg: #10263f;
+  --idx-strip-text: #f7fafd;
+  --idx-strip-dim: #a8bcd4;
+  --idx-orange: #d96f16;
+  --idx-purple: #6d3fc0;
+  --idx-blue: #2f6fed;
+}
+/* Cards: flat panel, gold hairline fading in from the top edge. */
+.wb1 .wb-card {
+  border-color: var(--border-soft);
+  background:
+    linear-gradient(90deg, transparent, var(--wb1-gb-b), transparent) top / 100% 1px no-repeat,
+    var(--surface);
+  box-shadow: var(--wb1-card-shadow);
+}
+@media (hover: hover) {
+  .wb1 .wb-card-hover:hover {
+    border-color: var(--wb1-line);
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-card);
+  }
+}
+/* Primary surfaces: 1px gradient border (highlight → gold → fade). */
+.wb1-gborder {
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background:
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    linear-gradient(140deg, var(--wb1-gb-a), var(--wb1-gb-b) 42%, var(--wb1-gb-c)) border-box;
+  box-shadow: var(--shadow-card);
+}
+/* Pointer flashlight: JS writes --mx/--my on the hovered surface. */
+.wb1-flash { position: relative; }
+.wb1-flash::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.35s;
+  background: radial-gradient(255px circle at var(--mx, -400px) var(--my, -400px), var(--wb1-flash), transparent 65%);
+}
+.wb1-flash.lit::after { opacity: 1; }
+/* Mono numerals + serif display, local stacks only. */
+.wb1-num {
+  font-family: ui-monospace, "SF Mono", "IBM Plex Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+.wb1-serif {
+  font-family: "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif;
+}
+/* Restrained entrance: rise + slight blur, once. */
+@keyframes wb1-reveal {
+  from { opacity: 0; transform: translateY(16px); filter: blur(4px); }
+  to { opacity: 1; transform: none; filter: none; }
+}
+.wb1-reveal { animation: wb1-reveal 0.8s cubic-bezier(0.22, 0.9, 0.28, 1) both; }
+
+/* ---- UI 测试版一 page shell, workbench tab only (2026-12-24,
+   owner: 开头上面的部分也要按测试版改，其余页面不动） ----
+   The whole top of the workbench page — page ground, eyebrow +
+   serif masthead, theme switch, tab panel, refresh button and
+   the marquee ticker — is the test build's header transplanted
+   at its original values. It renders only while the workbench
+   tab is active; every other tab keeps the console shell.
+   .wb1-page carries the test build's body ground: navy glow +
+   bg2 gradient (::before, fixed) and the fading dot grid
+   (::after, fixed, masked out by 420px). */
+.wb1-page {
+  position: relative;
+  background: var(--wb1-bg);
+  color: var(--text);
+}
+.wb1-page::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(1100px 520px at 85% -120px, var(--wb1-glow), transparent 62%),
+    linear-gradient(180deg, var(--wb1-bg2), var(--wb1-bg) 340px);
+}
+.wb1-page::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0.5;
+  background-image: radial-gradient(var(--border-soft) 1px, transparent 1px);
+  background-size: 26px 26px;
+  -webkit-mask-image: linear-gradient(180deg, #000 0, transparent 420px);
+  mask-image: linear-gradient(180deg, #000 0, transparent 420px);
+}
+/* progressive-blur top veil (test build): three backdrop-blur
+   layers with stepped masks + a ground-colour fade. Header
+   content sits above it (z-41 in markup). Absolute, not fixed
+   (2026-12-24 owner: 往下滑后不要上面的滑动条了）— the veil and
+   the ticker scroll away with the page, nothing sticks. */
+.wb1-topblur {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 118px;
+  z-index: 40;
+  pointer-events: none;
+}
+.wb1-topblur i { position: absolute; inset: 0; display: block; }
+.wb1-topblur i:nth-child(1) {
+  backdrop-filter: blur(1px);
+  -webkit-backdrop-filter: blur(1px);
+  -webkit-mask-image: linear-gradient(to top, transparent 55%, #000 78%);
+  mask-image: linear-gradient(to top, transparent 55%, #000 78%);
+}
+.wb1-topblur i:nth-child(2) {
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  -webkit-mask-image: linear-gradient(to top, transparent 68%, #000 88%, #000);
+  mask-image: linear-gradient(to top, transparent 68%, #000 88%, #000);
+}
+.wb1-topblur i:nth-child(3) {
+  backdrop-filter: blur(7px);
+  -webkit-backdrop-filter: blur(7px);
+  -webkit-mask-image: linear-gradient(to top, transparent 80%, #000 96%);
+  mask-image: linear-gradient(to top, transparent 80%, #000 96%);
+}
+.wb1-topblur::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, var(--wb1-bg) 8%, transparent 92%);
+  opacity: 0.82;
+}
+/* Marquee ticker (test build): edge-faded strip, the track loops
+   at 46s and pauses on hover / touch / focus. Not sticky
+   (2026-12-24 owner: 往下滑后不要上面的滑动条了）— it lives at
+   the top of the page and scrolls away like everything else. */
+.wb1-ticker {
+  position: relative;
+  margin-top: 12px;
+  padding: 8px 0;
+  border-block: 1px solid var(--border-soft);
+  background: var(--wb1-ticker-bg);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 4%, #000 96%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 4%, #000 96%, transparent);
+}
+.wb1-ticker-track {
+  display: flex;
+  width: max-content;
+  animation: wb1-tick 46s linear infinite;
+}
+.wb1-ticker:hover .wb1-ticker-track,
+.wb1-ticker:active .wb1-ticker-track,
+.wb1-ticker:focus-within .wb1-ticker-track {
+  animation-play-state: paused;
+}
+@keyframes wb1-tick { to { transform: translateX(-50%); } }
+.wb1-tick {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 0 20px;
+  border-right: 1px solid var(--border-soft);
+  white-space: nowrap;
+  font-size: 13px;
+}
+@keyframes wb1-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.wb1-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--down);
+  align-self: center;
+  box-shadow: 0 0 0 3px var(--wb1-glow);
+  animation: wb1-pulse 2.2s infinite;
+}
+
+/* Prominent live-status pill on workbench cards (2026-12-24,
+   owner: 盘中实时提示明显些）: intraday prints get a bright-green
+   breathing dot on a green-tinted ground; 最近价/收盘/每日更新
+   stay neutral grey so the two states read at a glance. */
+.wb1-live-pill-on {
+  background: color-mix(in srgb, var(--down) 20%, transparent);
+  border-color: color-mix(in srgb, var(--down) 55%, transparent);
+  color: color-mix(in srgb, var(--down) 68%, #fff);
+}
+.wb1-live-pill-on .wb1-live-pill-dot {
+  background: #2fd39b;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--down) 28%, transparent),
+    0 0 10px color-mix(in srgb, var(--down) 80%, transparent);
+  animation: wb1-pulse 1.6s ease-in-out infinite;
+}
+.wb1-live-pill-off {
+  background: var(--chip-bg);
+  border-color: var(--border-soft);
+  color: var(--dim);
+}
+.wb1-live-pill-off .wb1-live-pill-dot { background: var(--faint); }
+:root[data-theme="classic"] .wb1-live-pill-on {
+  background: color-mix(in srgb, var(--down) 14%, transparent);
+  border-color: color-mix(in srgb, var(--down) 50%, transparent);
+  color: color-mix(in srgb, var(--down) 82%, #000);
+}
+:root[data-theme="classic"] .wb1-live-pill-on .wb1-live-pill-dot {
+  background: var(--down);
+}
+/* Inline variant for tight spots (matrix 现价 status): same
+   bright-green language without the pill ground. */
+.wb1-live-text-on { color: color-mix(in srgb, var(--down) 68%, #fff); }
+.wb1-live-dot-on {
+  background: #2fd39b;
+  box-shadow: 0 0 8px color-mix(in srgb, var(--down) 85%, transparent);
+}
+:root[data-theme="classic"] .wb1-live-text-on {
+  color: color-mix(in srgb, var(--down) 82%, #000);
+}
+:root[data-theme="classic"] .wb1-live-dot-on { background: var(--down); }
+
+/* Status badge tones (2026-12-24, owner: 卡片右上角的提醒要有颜色
+   变化）: 市场温度 / 周K RSI top-right pills colour by meaning —
+   hot/greedy/high-volatility amber→orange-red→red, cold/fearful/
+   low-volatility soft green→green→bright teal-green, normal bands
+   calm blue-teal, true middle muted grey-gold. Semi-transparent
+   tint + same-colour hairline + same-colour text and dot, never a
+   solid block; extremes get a deeper tint and stronger edge.
+   Tone mapping lives in WorkbenchView (statusBadgeTone). */
+.wb1-badge {
+  --badge-c: var(--dim);
+  --badge-bg: 10%;
+  --badge-edge: 38%;
+  border: 1px solid color-mix(in srgb, var(--badge-c) var(--badge-edge), transparent);
+  background: color-mix(in srgb, var(--badge-c) var(--badge-bg), transparent);
+  color: var(--badge-c);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.05);
+  transition:
+    background-color 350ms ease,
+    border-color 350ms ease,
+    color 350ms ease;
+}
+.wb1-badge::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--badge-c);
+  vertical-align: 2px;
+  box-shadow: 0 0 6px color-mix(in srgb, var(--badge-c) 75%, transparent);
+}
+.wb1-badge--extreme-hot { --badge-c: #ff7a5c; --badge-bg: 17%; --badge-edge: 58%; }
+.wb1-badge--hot { --badge-c: #f08a5d; --badge-bg: 14%; --badge-edge: 50%; }
+.wb1-badge--warm { --badge-c: #e3b45e; }
+.wb1-badge--neutral { --badge-c: #bfb096; --badge-bg: 8%; --badge-edge: 34%; }
+.wb1-badge--calm { --badge-c: #6fc3d4; }
+.wb1-badge--cool { --badge-c: #7fc8a9; }
+.wb1-badge--cold { --badge-c: #3fbf8f; --badge-bg: 13%; --badge-edge: 46%; }
+.wb1-badge--extreme-cold { --badge-c: #2fd39b; --badge-bg: 16%; --badge-edge: 56%; }
+.wb1-badge--none { --badge-c: var(--faint); --badge-bg: 6%; --badge-edge: 30%; }
+.wb1-badge--none::before { box-shadow: none; }
+:root[data-theme="classic"] .wb1-badge {
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.55);
+}
+:root[data-theme="classic"] .wb1-badge::before { box-shadow: none; }
+:root[data-theme="classic"] .wb1-badge--extreme-hot { --badge-c: #c8432b; }
+:root[data-theme="classic"] .wb1-badge--hot { --badge-c: #bc4a1e; }
+:root[data-theme="classic"] .wb1-badge--warm { --badge-c: #8a5a10; }
+:root[data-theme="classic"] .wb1-badge--neutral { --badge-c: #77664a; }
+:root[data-theme="classic"] .wb1-badge--calm { --badge-c: #1d6e7d; }
+:root[data-theme="classic"] .wb1-badge--cool { --badge-c: #2c7a57; }
+:root[data-theme="classic"] .wb1-badge--cold { --badge-c: #12805c; }
+:root[data-theme="classic"] .wb1-badge--extreme-cold { --badge-c: #0e7a63; }
+:root[data-theme="classic"] .wb1-badge--none { --badge-c: #8a7a63; }
+
+@media (prefers-reduced-motion: reduce) {
+  .wb-rise, .wb-skeleton, .wb-flash-up, .wb-flash-down, .wb-drag-lift, .wb1-reveal {
+    animation: none;
+  }
+  .wb1-flash::after { display: none; }
+  .wb1-ticker { overflow-x: auto; }
+  .wb1-ticker-track, .wb1-live-dot, .wb1-live-pill-on .wb1-live-pill-dot { animation: none; }
+  .wb-card-hover, .wb1-badge { transition: none; }
+  .wb-card-hover:hover { transform: none; }
+  html.theme-anim body,
+  html.theme-anim body * {
+    transition: none !important;
+  }
+}
