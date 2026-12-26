@@ -18,3 +18,4 @@
 2. 按 drizzle/ 迁移建空库，首次刷新会自动抓取并积累数据（数据库不入库：里面有个人密钥、阈值和标的池，且行情数据可重新抓取）。
 3. 在页面表单填自己的 FRED/BEA/Bark 等密钥（不回显、只存服务端）。
 4. 图标 icon.webp 为二进制文件，未随代码同步，不影响功能。
+5. 不在 Muse 里跑也可以：仓库含原项目的 standalone/ 独立运行层、Dockerfile、docker-compose.yml 和 .env.example，照原项目方式自托管；原版 drizzle 迁移在 docs/upstream-drizzle/（Muse 版用等价迁移，见 drizzle/）。
