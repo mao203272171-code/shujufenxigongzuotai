@@ -8,14 +8,36 @@
 // the settings panel below; secrets are write-only.
 // All numbers come from getWorkbench; nothing is copied from the
 // reference screenshot.
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
-import { fmt, isIntradayPrint, liveQuoteMap, liveTimeText, signed, useLiveQuotes, type LiveData, type LiveQuote } from "./shared";
+import { bjDateText, fmt, isIntradayPrint, liveQuoteMap, liveTimeText, signed, styleRatioPair, useLiveQuotes, type LiveData, type LiveQuote } from "./shared";
+import {
+  RATIO_BUY_PCT,
+  RATIO_SELL_PCT,
+  StyleRatioOverview,
+  buildRatioModel,
+  liveRatioStats,
+  prefetchStyleRatioOverview,
+  styleRatioOverviewQuery,
+} from "./StyleRatioOverview";
+import { patchUiState, readUiState, restoreScrollPosition } from "./ui-state";
 
 const FIELDS = actionFields<typeof Actions>();
+
+// 静默更新 (2026-12-30): memoised cards — a 15s tick re-renders
+// only the card(s) whose quote actually changed (unchanged quotes
+// keep identity via stabilizeLive in shared.tsx); everything else
+// produces no DOM work and no visible refresh.
+const SparklineMemo = memo(Sparkline);
+const ScaleBarMemo = memo(ScaleBar);
+const RsiCardMemo = memo(RsiCard);
+const IndexTempCardMemo = memo(IndexTempCard);
+const TempCardMemo = memo(TempCard);
+const StyleRatioCardMemo = memo(StyleRatioCard);
+const PoolCardMemo = memo(PoolCard);
 
 type Workbench = ApiResponse<typeof api, "getWorkbench">;
 type WbItem = Workbench["items"][number];
@@ -306,10 +328,11 @@ function SectionTitle({
   );
 }
 
-/** A number that flashes its direction colour for a beat when a polled
- *  quote actually moves it. First paint never flashes. */
+/** A live number, updated silently (2026-12-30, owner: 你怎么还会
+ *  自动刷新): a polled tick changes only this text node — no
+ *  direction flash, no glow, no colour transition. The name stays
+ *  so call sites read the same; `value` is accepted for them. */
 function FlashNumber({
-  value,
   text,
   className,
 }: {
@@ -317,17 +340,7 @@ function FlashNumber({
   text: string;
   className?: string;
 }) {
-  const prev = useRef<number | null>(null);
-  const [flash, setFlash] = useState<"" | "wb-flash-up" | "wb-flash-down">("");
-  useEffect(() => {
-    const before = prev.current;
-    prev.current = value;
-    if (before == null || value == null || before === value) return;
-    setFlash(value > before ? "wb-flash-up" : "wb-flash-down");
-    const t = window.setTimeout(() => setFlash(""), 950);
-    return () => window.clearTimeout(t);
-  }, [value]);
-  return <span className={`${className ?? ""} transition-colors duration-300 ${flash}`}>{text}</span>;
+  return <span className={className}>{text}</span>;
 }
 
 type WbAlertItem = Workbench["alerts"][number];
@@ -580,7 +593,7 @@ function ScaleBar({
         {pos != null ? (
           <span
             aria-hidden
-            className="absolute top-1/2 h-[15px] w-[15px] -translate-x-1/2 -translate-y-1/2 rounded-full border-[2.5px] border-[var(--gold)] bg-[var(--surface-3)] shadow-[0_2px_8px_rgb(0_0_0/0.35)] transition-[left] duration-700 ease-out"
+            className="absolute top-1/2 h-[15px] w-[15px] -translate-x-1/2 -translate-y-1/2 rounded-full border-[2.5px] border-[var(--gold)] bg-[var(--surface-3)] shadow-[0_2px_8px_rgb(0_0_0/0.35)]"
             style={{ left: `${pos}%` }}
           />
         ) : null}
@@ -729,11 +742,13 @@ function RsiCard({
       </div>
       {rsi ? (
         <>
-          {/* Fixed-height value block: on phones 上周/差值 wraps
-              under the big number, on desktop it sits beside it —
-              either way the scale bar starts at the same y. */}
-          <div className="mt-3 flex h-[76px] flex-wrap content-start items-baseline gap-x-2 gap-y-1 min-[820px]:h-[58px]">
-            <span className={`wb1-num text-[clamp(34px,8vw,44px)] font-semibold leading-none transition-colors duration-300 ${priceCls(rsiDelta)}`}>
+          {/* Fixed-height value block: on phones 上周/差值/盘中预估
+              (three lines) wraps under the big number, on desktop
+              it sits beside it — either way the scale bar starts
+              at the same y. Phone height must hold number + three
+              lines or 盘中预估 overprints the scale bar. */}
+          <div className="mt-3 flex h-[104px] flex-wrap content-start items-baseline gap-x-2 gap-y-1 min-[820px]:h-[58px]">
+            <span className={`wb1-num text-[clamp(34px,8vw,44px)] font-semibold leading-none ${priceCls(rsiDelta)}`}>
               {fmt(rsi.value, 1)}
             </span>
             <span className="ml-auto shrink-0 whitespace-nowrap text-right text-xs leading-[1.45] text-[var(--faint)]">
@@ -757,7 +772,7 @@ function RsiCard({
                     title="以盘中现价作本周未完成周K滚动计算的预估值，非收盘口径"
                   >
                     盘中预估{" "}
-                    <span className={`wb1-num text-[12.5px] font-semibold transition-colors duration-300 ${priceCls(rsiEst - rsi.value)}`}>
+                    <span className={`wb1-num text-[12.5px] font-semibold ${priceCls(rsiEst - rsi.value)}`}>
                       {fmt(rsiEst, 1)}
                     </span>
                   </span>
@@ -766,7 +781,7 @@ function RsiCard({
             </span>
           </div>
           <div className="mt-4">
-            <ScaleBar
+            <ScaleBarMemo
               max={100}
               value={rsi.value}
               segments={[
@@ -785,7 +800,7 @@ function RsiCard({
             />
           </div>
           <div className="mt-3">
-            <Sparkline
+            <SparklineMemo
               values={rsi.weeklyCloses}
               up={sparkUp}
               ariaLabel={`${item.name} 近52周周线收盘走势`}
@@ -858,10 +873,54 @@ function RsiCard({
 // PE-TTM历史分位 1/5/10年 left-aligned with blue bars, 口径小字 at the
 // foot. Numbers arrive computed from getWorkbench (daily snapshot);
 // the card only formats. Missing values print 「—」, never a guess.
-function IndexTempCard({ card }: { card: WbIndexTemp }) {
-  const dateLabel = /^\d{4}-\d{2}-\d{2}$/.test(card.date)
-    ? `${Number(card.date.slice(5, 7))}月${Number(card.date.slice(8, 10))}日`
-    : "—";
+function IndexTempCard({
+  card: baseCard,
+  live,
+  markets,
+}: {
+  card: WbIndexTemp;
+  live?: LiveQuote;
+  markets?: LiveData["markets"];
+}) {
+  // 伯克希尔B盘中折算 (2026-12-30, owner: 美股开盘页面没数据）:
+  // the daily snapshot stays the base; while BRK.B trades, PE /
+  // 远期PE / 当前回撤 roll silently with the 15s live print
+  // (PE = 盘中价 ÷ TTM EPS 35.82, the rest scaled by price vs
+  // the snapshot close implied by its PE). Only this card
+  // re-renders, only when the print actually moves.
+  const liveBrk =
+    baseCard.key === "brkb" &&
+    live != null &&
+    live.price > 0 &&
+    baseCard.pe != null &&
+    baseCard.pe > 0 &&
+    isIntradayPrint(live, markets)
+      ? live
+      : null;
+  const card: WbIndexTemp = liveBrk
+    ? (() => {
+        const basePrice = (baseCard.pe as number) * 35.82;
+        const coef = liveBrk.price / basePrice;
+        return {
+          ...baseCard,
+          pe: Math.round((liveBrk.price / 35.82) * 100) / 100,
+          secondaryValue:
+            baseCard.secondaryValue == null
+              ? null
+              : Math.round(baseCard.secondaryValue * coef * 100) / 100,
+          currentDrawdown:
+            baseCard.currentDrawdown == null
+              ? null
+              : Math.round(((1 + baseCard.currentDrawdown / 100) * coef - 1) * 10000) / 100,
+          note: baseCard.note.replaceAll("收盘价", "盘中价"),
+        };
+      })()
+    : baseCard;
+  const dateLabel = liveBrk
+    ? `盘中 ${liveTimeText(liveBrk.quoteTime)}`
+    : /^\d{4}-\d{2}-\d{2}$/.test(card.date)
+      ? `${Number(card.date.slice(5, 7))}月${Number(card.date.slice(8, 10))}日`
+      : "—";
   const num2 = (v: number | null) => (v == null ? "—" : fmt(v, 2));
   const ddText = (v: number | null) => (v == null ? "—" : `${fmt(v, 2)}%`);
   const pctText = (v: number | null) =>
@@ -946,7 +1005,7 @@ function IndexTempCard({ card }: { card: WbIndexTemp }) {
                   className="mt-2 h-[5px] overflow-hidden rounded-full bg-[var(--track)]"
                 >
                   <div
-                    className="h-full rounded-full bg-[var(--idx-blue)] transition-[width] duration-700 ease-out"
+                    className="h-full rounded-full bg-[var(--idx-blue)]"
                     style={{ width: `${v == null ? 0 : Math.min(100, Math.max(0, v))}%` }}
                   />
                 </div>
@@ -1126,9 +1185,15 @@ function TempCard({
   const statusTail = temp.status.includes(" · ")
     ? temp.status.split(" · ").slice(1).join(" · ")
     : "";
-  // Yesterday = previous daily print in the stored history; the
-  // delta is live-vs-yesterday intraday, close-vs-close after.
-  const prev = hist.length > 1 ? (hist[hist.length - 2] as number) : null;
+  // Yesterday = the live quote's own prevClose (same source as
+  // the print it sits beside). The stored history's second-last
+  // point is NOT reliably yesterday: whether today's intraday
+  // bar has been written yet varies by series, so VXN showed
+  // 前日 as 昨日 with the delta sign flipped (2026-12-30 full
+  // self-test: card +1.05% vs actual -2.17%). Dividend has no
+  // live leg; its official history tail is exact.
+  const prev =
+    live?.prevClose ?? (hist.length > 1 ? (hist[hist.length - 2] as number) : null);
   const delta =
     temp.value != null && prev != null
       ? meta.deltaPct
@@ -1172,7 +1237,7 @@ function TempCard({
           className={`wb1-num text-[clamp(34px,8vw,44px)] font-semibold leading-none ${priceCls(delta)}`}
         />
         {meta.unit ? (
-          <span className={`text-[13px] transition-colors duration-300 ${priceCls(delta)}`}>{meta.unit}</span>
+          <span className={`text-[13px] ${priceCls(delta)}`}>{meta.unit}</span>
         ) : null}
         {prev != null ? (
           <span className="ml-auto shrink-0 whitespace-nowrap text-right text-xs leading-[1.45] text-[var(--faint)]">
@@ -1207,7 +1272,7 @@ function TempCard({
               {temp.value != null ? (
                 <span
                   aria-hidden
-                  className="absolute top-1/2 h-[15px] w-[15px] -translate-x-1/2 -translate-y-1/2 rounded-full border-[2.5px] border-[var(--gold)] bg-[var(--surface-3)] shadow-[0_2px_8px_rgb(0_0_0/0.35)] transition-[left] duration-700 ease-out"
+                  className="absolute top-1/2 h-[15px] w-[15px] -translate-x-1/2 -translate-y-1/2 rounded-full border-[2.5px] border-[var(--gold)] bg-[var(--surface-3)] shadow-[0_2px_8px_rgb(0_0_0/0.35)]"
                   style={{ left: `${Math.min(100, Math.max(0, temp.value))}%` }}
                 />
               ) : null}
@@ -1219,7 +1284,7 @@ function TempCard({
             </div>
           </div>
         ) : (
-          <ScaleBar
+          <ScaleBarMemo
             max={meta.max}
             value={temp.value}
             segments={meta.segments}
@@ -1246,7 +1311,7 @@ function TempCard({
               </div>
               <div aria-hidden className="mt-1.5 h-1 overflow-hidden rounded-sm bg-[var(--chip-bg)]">
                 <div
-                  className="h-full rounded-sm bg-[linear-gradient(90deg,var(--gold),var(--up))] transition-[width] duration-700 ease-out"
+                  className="h-full rounded-sm bg-[linear-gradient(90deg,var(--gold),var(--up))]"
                   style={{ width: `${v != null ? Math.min(100, Math.max(0, v)) : 0}%` }}
                 />
               </div>
@@ -1281,7 +1346,7 @@ function TempCard({
       )}
       {hist.length > 1 ? (
         <div className="mt-3">
-          <Sparkline
+          <SparklineMemo
             values={hist}
             up={histUp}
             ariaLabel={`${meta.title}近 ${hist.length} 个交易日${meta.historyLabel}走势`}
@@ -1322,15 +1387,17 @@ function TempCard({
           >
             {/* temp.live only means a live-layer print exists; the
                 bright-green 盘中实时 pill additionally requires the
-                print to be fresh (<20min, Beijing-stamped date) —
-                a US-close VIX print at Beijing afternoon is 最近价. */}
+                print to be fresh (<6min, Beijing-stamped date) —
+                a US-close VIX print at Beijing afternoon is 最近价,
+                and so is VXN's ~15min-delayed Yahoo print, which a
+                20-minute window used to pass as 实时. */}
             {(() => {
               const printMs =
                 temp.date.length > 10
                   ? Date.parse(`${temp.date.replace(" ", "T")}:00+08:00`)
                   : Number.NaN;
               const ageMs = Date.now() - printMs;
-              const fresh = temp.live && ageMs > -5 * 60_000 && ageMs < 20 * 60_000;
+              const fresh = temp.live && ageMs > -5 * 60_000 && ageMs < 6 * 60_000;
               return (
                 <LivePill
                   on={fresh}
@@ -1354,10 +1421,186 @@ function TempCard({
             {/* Source never ellipsizes (owner: 有字没显示出来）:
                 short names only, full source in the row title. */}
             <span className="ml-auto shrink-0 whitespace-nowrap text-[10.5px] text-[var(--faint)]">
-              {TEMP_SOURCE_SHORT[temp.key] ?? temp.source}
+              {/* VIX rides Sina's real-time print when it is the
+                  fresher leg (2026-12-30); name the actual source. */}
+              {temp.key === "vix" && live?.source.includes("新浪")
+                ? "新浪"
+                : (TEMP_SOURCE_SHORT[temp.key] ?? temp.source)}
             </span>
           </div>
         </div>
+      </div>
+    </article>
+  );
+}
+
+/** 创业板 / 中证红利比值卡 (2026-12-30, owner: 按他的完整复制，
+ *  不用我的数据和要求了）: entry card under the four temperature
+ *  cards, same discipline as the overview it opens — 5 年滚动
+ *  分位（近 1250 交易日）≤5% 切创业板 / ≥99% 卖回红利，中间
+ *  中性区间. Percentile from the same history + model as the
+ *  overview (prefetched idle, quantized live tail, silent).
+ *  两腿整对口径： ratio only when both legs same-source /
+ *  same-date / same freshness (styleRatioPair); footer names
+ *  the source and both leg print times. */
+function StyleRatioCard({
+  chinext,
+  dividend,
+  markets,
+  onOpen,
+}: {
+  chinext: LiveQuote | undefined;
+  dividend: LiveQuote | undefined;
+  markets: LiveData["markets"] | undefined;
+  onOpen: () => void;
+}) {
+  const pair = styleRatioPair(chinext, dividend, markets);
+  const ratio = pair.ratio;
+  const history = useQuery({
+    ...styleRatioOverviewQuery,
+    notifyOnChangeProps: ["data"],
+  });
+  const basePoints = history.data?.points;
+  const ratioPrint = ratio != null ? Math.round(ratio * 10000) / 10000 : null;
+  const pairConsistent = pair.consistent;
+  const printIso =
+    chinext && dividend
+      ? chinext.quoteTime < dividend.quoteTime
+        ? chinext.quoteTime
+        : dividend.quoteTime
+      : (chinext?.quoteTime ?? dividend?.quoteTime ?? "");
+  // Model from daily history only (identity frozen by
+  // stabilizeOverview); the live percentile overlays as text —
+  // a 15s tick must never rebuild the 16y model （页面为啥有刷新）.
+  const model = useMemo(
+    () => (basePoints && basePoints.length > 0 ? buildRatioModel(basePoints) : null),
+    [basePoints],
+  );
+  const quoteDate = printIso ? bjDateText(printIso) : "";
+  const liveStats = useMemo(
+    () =>
+      model && pairConsistent && ratioPrint != null
+        ? liveRatioStats(model, ratioPrint, quoteDate)
+        : null,
+    [model, pairConsistent, ratioPrint, quoteDate],
+  );
+  const pctNow = liveStats
+    ? liveStats.pct
+    : model
+      ? (model.pct[model.pct.length - 1] ?? null)
+      : null;
+  const zone =
+    pctNow == null
+      ? {
+          // Ratio present but history still loading is not
+          // "暂无数据" (2026-12-31 audit capture showed both).
+          label: ratio != null && !history.isError ? "分位加载中" : "暂无数据",
+          tone: "none" as BadgeTone,
+        }
+      : pctNow <= RATIO_BUY_PCT
+        ? { label: "买点区", tone: "extreme-cold" as BadgeTone }
+        : pctNow >= RATIO_SELL_PCT
+          ? { label: "卖点区", tone: "extreme-hot" as BadgeTone }
+          : { label: "中性区间", tone: "neutral" as BadgeTone };
+  const intraday = pair.intraday;
+  const pillLabel = pair.pillLabel;
+  return (
+    <article
+      className="wb-card wb-card-hover mt-3 cursor-pointer overflow-hidden p-[18px] max-[400px]:p-[15px_14px]"
+      role="button"
+      tabIndex={0}
+      onClick={onOpen}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpen();
+        }
+      }}
+      aria-label={`创业板 / 中证红利比值 ${ratio != null ? fmt(ratio, 4) : "暂无数据"}，5 年滚动分位 ${pctNow != null ? `${fmt(pctNow, 1)}%` : zone.label}，${zone.label}，点开查看比值总览`}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="h-[20px] truncate text-[14.5px] font-[650] leading-[1.35] text-[var(--text)]">
+          创业板 / 中证红利
+        </div>
+        <span
+          className={`shrink-0 whitespace-nowrap rounded-full px-[9px] py-[3px] text-[11px] font-[650] leading-normal ${zoneBadgeCls(zone.tone)}`}
+        >
+          {zone.label}
+        </span>
+      </div>
+      <div className="mt-3 flex items-end justify-between gap-4">
+        <FlashNumber
+          value={ratio}
+          text={ratio != null ? fmt(ratio, 4) : "—"}
+          className="wb1-num text-[clamp(30px,7.2vw,40px)] font-semibold leading-none text-[var(--text)]"
+        />
+        <dl className="shrink-0 space-y-1 text-right text-[12.5px] leading-[1.45]">
+          <div className="whitespace-nowrap">
+            <dt className="inline text-[var(--faint)]">创业板指 </dt>
+            <dd className="wb1-num inline font-semibold text-[var(--dim)]">
+              {chinext ? fmt(chinext.price, 2) : "—"}
+            </dd>
+          </div>
+          <div className="whitespace-nowrap">
+            <dt className="inline text-[var(--faint)]">中证红利 </dt>
+            <dd className="wb1-num inline font-semibold text-[var(--dim)]">
+              {dividend ? fmt(dividend.price, 2) : "—"}
+            </dd>
+          </div>
+          <div className="whitespace-nowrap">
+            <dt className="inline text-[var(--faint)]">5年分位 </dt>
+            <dd className="wb1-num inline font-semibold text-[var(--dim)]">
+              {pctNow != null ? `${fmt(pctNow, 1)}%` : "—"}
+            </dd>
+          </div>
+        </dl>
+      </div>
+      <div className="mt-4">
+        <div
+          className="relative"
+          role="img"
+          aria-label={`5 年滚动分位 0 至 100，5% 以下切创业板，99% 以上卖回红利，当前 ${pctNow != null ? `${fmt(pctNow, 1)}%` : zone.label}`}
+        >
+          <div
+            aria-hidden
+            className="h-[6px] w-full rounded-full"
+            style={{
+              background:
+                "linear-gradient(90deg,#14b8a6,#22c55e 35%,#eab308 65%,#f97316 85%,#ef4444)",
+            }}
+          />
+          {pctNow != null ? (
+            <span
+              aria-hidden
+              className="absolute top-1/2 h-[13px] w-[13px] -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[var(--surface)] bg-[var(--text)] shadow-[0_2px_8px_rgb(0_0_0/0.35)]"
+              style={{ left: `${Math.min(100, Math.max(0, pctNow))}%` }}
+            />
+          ) : null}
+        </div>
+        {/* Labels pinned to the bar ends, not centred on the 5% /
+            99% ticks: centred at 5% the buy label overflowed the
+            card's left edge and clipped (2026-12-30 self-test). */}
+        <div className="wb1-num relative mt-[7px] h-4 text-[11px] leading-4">
+          <span className="absolute left-0 whitespace-nowrap font-semibold text-[var(--down)]">
+            5% 切创业板
+          </span>
+          <span className="absolute right-0 whitespace-nowrap font-semibold text-[var(--up)]">
+            99% 卖回红利
+          </span>
+        </div>
+      </div>
+      <div className="mt-3 border-t border-[var(--border-soft)] pt-[11px]">
+        <div className="flex items-center gap-2">
+          <LivePill on={intraday} label={pillLabel} title={printIso || undefined} />
+          <span className="ml-auto shrink-0 whitespace-nowrap text-[11.5px] font-medium text-[var(--accent)]">
+            点开总览 ›
+          </span>
+        </div>
+        {pair.sourceLine ? (
+          <div className="wb1-num mt-1.5 text-[10.5px] leading-relaxed text-[var(--faint)]" title={pair.sourceLine}>
+            {pair.sourceLine}
+          </div>
+        ) : null}
       </div>
     </article>
   );
@@ -1622,7 +1865,7 @@ function AlertChannelsPanel() {
       <div className="mt-3 max-w-xs">
         <ConfigField
           label="防重复冷却（小时）"
-          hint="同一指标同一方向在此时间内只发一次（默认 24 小时，0 = 不冷却）。随任一通道「保存配置」一并保存。"
+          hint="同一指标同一方向在此时间内只发一次（默认 24 小时；最短 30 分钟防重复，填 0 也按 30 分钟）。随任一通道「保存配置」一并保存。"
         >
           <input
             {...FIELDS.saveAlertChannel.cooldownHours}
@@ -2113,11 +2356,11 @@ function PoolCard({
   item: WbItem;
   live: LiveQuote | undefined;
   intraday: boolean;
-  onRemove: () => void;
+  onRemove: (symbol: string) => void;
   removing: boolean;
   dragPlaceholder?: boolean;
-  onCardPointerDown?: (e: ReactPointerEvent<HTMLLIElement>) => void;
-  onCardKeyDown?: (e: ReactKeyboardEvent<HTMLLIElement>) => void;
+  onCardPointerDown?: (item: WbItem, e: ReactPointerEvent<HTMLLIElement>) => void;
+  onCardKeyDown?: (item: WbItem, e: ReactKeyboardEvent<HTMLLIElement>) => void;
 }) {
   const price = live?.price ?? item.close;
   const chg = live?.changePct ?? item.returns.d1;
@@ -2145,8 +2388,8 @@ function PoolCard({
     <li
       data-symbol={item.symbol}
       tabIndex={onCardPointerDown ? 0 : undefined}
-      onPointerDown={onCardPointerDown}
-      onKeyDown={onCardKeyDown}
+      onPointerDown={onCardPointerDown ? (e) => onCardPointerDown(item, e) : undefined}
+      onKeyDown={onCardKeyDown ? (e) => onCardKeyDown(item, e) : undefined}
       onContextMenu={onCardPointerDown ? (e) => e.preventDefault() : undefined}
       // No touch-action restriction here: `touch-pan-y` handed every
       // vertical move to the browser's scroller (pointercancel), so
@@ -2186,7 +2429,7 @@ function PoolCard({
           aria-label={`删除 ${item.name}`}
           disabled={removing}
           onPointerDown={(e) => e.stopPropagation()}
-          onClick={onRemove}
+          onClick={() => onRemove(item.symbol)}
           className="-mr-2 -mt-1.5 flex h-9 w-9 min-h-0 shrink-0 items-center justify-center rounded-full text-[16px] leading-none text-[var(--faint)] transition hover:bg-[var(--chip-bg)] hover:text-[var(--up)] disabled:opacity-30"
         >
           ×
@@ -2234,7 +2477,7 @@ function PoolCard({
       </div>
       {item.spark.length > 1 ? (
         <div className="mt-2">
-          <Sparkline values={item.spark} up={sparkUp} ariaLabel={`${item.name} 近30个交易日走势`} className="h-[38px] w-full" />
+          <SparklineMemo values={item.spark} up={sparkUp} ariaLabel={`${item.name} 近30个交易日走势`} className="h-[38px] w-full" />
         </div>
       ) : (
         <div className="mt-2 flex h-[38px] items-center text-[11px] text-[var(--faint)]">走势积累中</div>
@@ -2316,8 +2559,14 @@ type DragUi = {
  *  Status bands mirror the server's vixStatus/vxnStatus/
  *  fgRatingLabel exactly. Dividend has no live leg (official daily
  *  print) and passes through untouched. */
+const overlayTempCache = new WeakMap<
+  WbTemp,
+  { live: LiveQuote | undefined; result: WbTemp }
+>();
 function overlayTemp(temp: WbTemp, live: LiveQuote | undefined): WbTemp {
   if (!live || temp.key === "dividend") return temp;
+  const cached = overlayTempCache.get(temp);
+  if (cached && cached.live === live) return cached.result;
   const v = live.price;
   const status =
     temp.key === "vix"
@@ -2353,16 +2602,269 @@ function overlayTemp(temp: WbTemp, live: LiveQuote | undefined): WbTemp {
     hourCycle: "h23",
   }).formatToParts(new Date(live.quoteTime));
   const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
-  return {
+  const result: WbTemp = {
     ...temp,
     value: v,
     status,
     date: `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}`,
     live: true,
   };
+  overlayTempCache.set(temp, { live, result });
+  return result;
 }
 
-export function WorkbenchView() {
+
+/** 收益全景矩阵 as a memoised module (2026-12-30, owner: 不要再
+ *  有页面刷新）: subscribes to nothing itself — it re-renders
+ *  only when pool items, their own quotes, markets, or sort
+ *  actually change; a tick in any other module (ticker, temps,
+ *  ratio) produces zero matrix DOM work. */
+function MatrixSection({
+  items,
+  orderedItems,
+  liveMap,
+  markets,
+  sortCol,
+  sortDesc,
+  setSortCol,
+  setSortDesc,
+}: {
+  items: WbItem[];
+  orderedItems: WbItem[];
+  liveMap: Map<string, LiveQuote>;
+  markets: LiveData["markets"] | undefined;
+  sortCol: MatrixCol | null;
+  sortDesc: boolean;
+  setSortCol: (col: MatrixCol | null) => void;
+  setSortDesc: (desc: boolean) => void;
+}) {
+  const liveFor = (symbol: string) => liveMap.get(`wb:${symbol}`);
+  const intradayFor = (symbol: string) => {
+    const q = liveFor(symbol);
+    return q ? isIntradayPrint(q, markets) : false;
+  };
+  return (
+    <>
+{/* 02 收益全景矩阵 */}
+<SectionTitle
+  index="02"
+  title="收益全景矩阵"
+  right={
+    sortCol ? (
+      <button
+        type="button"
+        onClick={() => setSortCol(null)}
+        className="rounded-full border border-[var(--border-soft)] bg-[var(--veil)] px-2.5 py-1 text-[11px] font-medium text-[var(--dim)] transition hover:text-[var(--text)]"
+      >
+        恢复标的池顺序
+      </button>
+    ) : (
+      <span>点列头排序</span>
+    )
+  }
+/>
+<div className="wb1-gborder wb1-flash -mx-3 mt-4 overflow-hidden px-1.5 pb-2 pt-2 min-[820px]:mx-0">
+  {/* CSS grid, not <table>: iOS Safari mis-sizes percentage
+      colgroups under table-fixed, which squeezed the return
+      columns off the card edge (owner screenshot 2026-12-24).
+      fr columns hold on every engine; short names keep the
+      first column narrow enough for 现价 + six return
+      columns to sit complete on phones, test-build style. */}
+  {items.length > 0 ? (
+    <div role="table" aria-label="收益全景矩阵" className="tabular-nums">
+      <div
+        role="row"
+        className="grid grid-cols-[minmax(0,1.6fr)_repeat(8,minmax(0,1fr))] items-end border-b border-[var(--wb1-line)] text-xs text-[var(--faint)] sm:grid-cols-[minmax(0,2.2fr)_repeat(8,minmax(0,1fr))]"
+      >
+        <div role="columnheader" className="pb-2 pl-2.5 pt-2.5 font-medium sm:pb-2.5 sm:pl-3.5 sm:pt-3">
+          标的
+        </div>
+        <div role="columnheader" className="pb-2 pr-1 pt-2.5 text-right font-medium sm:pb-2.5 sm:pt-3">
+          现价
+        </div>
+        {MATRIX_COLS.map((c) => (
+          <div
+            key={c.key}
+            role="columnheader"
+            aria-sort={sortCol === c.key ? (sortDesc ? "descending" : "ascending") : undefined}
+            className="min-w-0 pr-0.5 last:pr-1.5 sm:pr-2 sm:last:pr-3"
+          >
+            <button
+              type="button"
+              aria-label={`按${c.label}排序`}
+              onClick={() => {
+                if (sortCol === c.key && sortDesc) setSortDesc(false);
+                else if (sortCol === c.key) setSortCol(null);
+                else {
+                  setSortCol(c.key);
+                  setSortDesc(true);
+                }
+              }}
+              className={`flex w-full items-center justify-end gap-[3px] whitespace-nowrap px-0 py-1.5 text-[10px] transition-colors hover:text-[var(--text)] sm:text-xs ${sortCol === c.key ? "font-[650] text-[var(--wb1-gold-hi)]" : ""}`}
+            >
+              {c.label}
+              {sortCol === c.key ? (
+                <span aria-hidden className="text-[9px] text-[var(--gold)]">
+                  {sortDesc ? "▼" : "▲"}
+                </span>
+              ) : null}
+            </button>
+          </div>
+        ))}
+      </div>
+        {(() => {
+          const valueOf = (item: WbItem, col: MatrixCol): number | null => {
+            const q = liveFor(item.symbol);
+            if (q && intradayFor(item.symbol)) {
+              // 昨日 = source change print when present
+              // (futures settle caliber included).
+              if (col === "d1" && q.changePct != null) return q.changePct;
+              // Every other column rolls too (2026-12-24):
+              // live price on the 前复权 caliber against the
+              // server-supplied base close for that column.
+              const base = item.bases?.[col];
+              if (base != null && base > 0 && item.adjRatio != null && item.adjRatio > 0) {
+                return Math.round(((q.price * item.adjRatio) / base - 1) * 10000) / 100;
+              }
+            }
+            return item.returns[col] ?? null;
+          };
+          const rows = [...orderedItems];
+          if (sortCol) {
+            rows.sort((a, b) => {
+              const va = valueOf(a, sortCol) ?? -Infinity;
+              const vb = valueOf(b, sortCol) ?? -Infinity;
+              return sortDesc ? vb - va : va - vb;
+            });
+          }
+          const extremes = new Map<MatrixCol, { max: number; min: number; maxAbs: number }>();
+          for (const c of MATRIX_COLS) {
+            const vals = orderedItems
+              .map((it) => valueOf(it, c.key))
+              .filter((v): v is number => v != null);
+            if (vals.length > 1)
+              extremes.set(c.key, {
+                max: Math.max(...vals),
+                min: Math.min(...vals),
+                maxAbs: Math.max(...vals.map((v) => Math.abs(v)), 0.01),
+              });
+          }
+          return rows.map((item) => {
+            const q = liveFor(item.symbol);
+            const intraday = intradayFor(item.symbol);
+            return (
+              <div
+                key={item.symbol}
+                role="row"
+                className="grid grid-cols-[minmax(0,1.6fr)_repeat(8,minmax(0,1fr))] items-center border-b border-[var(--border-soft)] transition-colors last:border-0 hover:bg-[var(--veil)] sm:grid-cols-[minmax(0,2.2fr)_repeat(8,minmax(0,1fr))]"
+              >
+                <div role="cell" className="min-w-0 py-[11px] pl-2.5 pr-0.5 sm:py-[13px] sm:pl-3.5 sm:pr-1">
+                  <div
+                    className="truncate text-[12px] font-[620] leading-[1.3] text-[var(--text)] sm:text-[13.5px]"
+                    title={item.name}
+                  >
+                    {matrixName(item)}
+                  </div>
+                  <div
+                    className="wb1-num mt-0.5 truncate text-[9.5px] text-[var(--faint)] sm:text-[11px]"
+                    title={item.date ? `${item.displayCode} · ${item.date}` : undefined}
+                  >
+                    <span className="sm:hidden">{item.displayCode.split(".")[0]}</span>
+                    <span className="hidden sm:inline">
+                      {item.displayCode}
+                      {item.date ? ` · ${item.date.slice(5)}` : " · 待刷新"}
+                    </span>
+                  </div>
+                </div>
+                <div role="cell" className="min-w-0 py-[11px] pr-1 text-right sm:py-[13px]">
+                  <FlashNumber
+                    value={q?.price ?? item.close}
+                    text={priceText(q?.price ?? item.close)}
+                    className={`wb1-num block truncate text-[9px] font-semibold tracking-[-0.08em] sm:text-sm sm:tracking-normal ${priceCls(valueOf(item, "d1"))}`}
+                  />
+                  <span
+                    className={`mt-1 flex items-center justify-end gap-1 text-[10px] font-[650] ${intraday ? "wb1-live-text-on" : "text-[var(--faint)]"}`}
+                    title={
+                      q
+                        ? intraday
+                          ? `盘中实时 ${liveTimeText(q.quoteTime)}`
+                          : `最近价 ${liveTimeText(q.quoteTime)}`
+                        : item.date
+                          ? `${item.date} 收盘`
+                          : undefined
+                    }
+                  >
+                    <span
+                      aria-hidden
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${intraday ? "wb1-live-dot-on" : "bg-[var(--faint)]"}`}
+                    />
+                    <span className="wb1-num">
+                      {q ? liveTimeText(q.quoteTime) : item.date ? item.date.slice(5) : "—"}
+                    </span>
+                  </span>
+                </div>
+                {MATRIX_COLS.map((c) => {
+                  const v = valueOf(item, c.key);
+                  const ex = extremes.get(c.key);
+                  const isExtreme = v != null && ex != null && (v === ex.max || v === ex.min);
+                  return (
+                    <div
+                      key={c.key}
+                      role="cell"
+                      className="min-w-0 py-[11px] pr-0.5 text-right last:pr-1.5 sm:py-[13px] sm:pr-2 sm:last:pr-3"
+                    >
+                      <span
+                        className={`wb1-num block truncate text-[9px] tracking-[-0.08em] sm:text-sm sm:tracking-normal ${moveCls(v)} ${
+                          isExtreme ? "font-bold" : "font-medium"
+                        }`}
+                        title={pctText(v)}
+                      >
+                        <span className="sm:hidden">{pctText1(v)}</span>
+                        <span className="hidden sm:inline">{pctText(v)}</span>
+                        {intraday ? (
+                          <span className="ml-0.5 hidden align-super text-[8px] opacity-70 sm:inline">盘中</span>
+                        ) : null}
+                      </span>
+                      <span
+                        aria-hidden
+                        className={`mt-[5px] block h-[3px] rounded-sm bg-current ${moveCls(v)} ${isExtreme ? "opacity-80" : "opacity-55"}`}
+                        style={{
+                          width: `${v != null && ex ? Math.max(6, (Math.abs(v) / ex.maxAbs) * 100) : 0}%`,
+                          marginLeft: "auto",
+                        }}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          });
+        })()}
+    </div>
+  ) : (
+    <p className="px-5 py-10 text-center text-sm text-[var(--dim)]">标的池为空，矩阵暂无数据。</p>
+  )}
+  <div className="px-3.5 pb-1 pt-2.5 text-xs text-[var(--faint)]">
+    <p>
+      前复权收盘口径 · 红涨绿跌只染数字
+      {items.some((it) => intradayFor(it.symbol)) ? " · 全列盘中滚动" : ""}
+    </p>
+    <details className="mt-1">
+      <summary className="min-h-0 cursor-pointer py-0.5 text-[11px] leading-5">口径说明</summary>
+      <p className="mt-1 leading-relaxed">
+        区间涨跌按前复权收盘价（Yahoo adjclose，分红拆股已调整），期货按主力连续合约拼接价（国内东财主连、国际 Yahoo 连续）；昨日 = 上一交易日，近一周/一月/三月/半年/一年 =
+        7/30/91/182/365 天前最近交易日至今，今年 = 上年末最后一个交易日收盘至今。盘中时段现价与全部区间列按实时报价滚动（现价折前复权口径对各列基准收盘）并标注「盘中」，收盘后自动回到收盘口径；每列最优/最差加粗，默认跟随标的池顺序。手机端区间数字显示一位小数，完整值见桌面端。
+      </p>
+    </details>
+  </div>
+</div>
+
+    </>
+  );
+}
+const MatrixSectionMemo = memo(MatrixSection);
+
+function WorkbenchViewInner() {
   const queryClient = useQueryClient();
   const [wbSeed] = useState(() => readWbSeed());
   const q = useQuery({
@@ -2374,6 +2876,7 @@ export function WorkbenchView() {
     staleTime: 30_000,
     refetchInterval: 60_000,
     refetchOnWindowFocus: true,
+    notifyOnChangeProps: ["data", "error"],
     initialData: wbSeed?.data,
     initialDataUpdatedAt: wbSeed?.at,
   });
@@ -2386,6 +2889,47 @@ export function WorkbenchView() {
   const [inputError, setInputError] = useState("");
   const [notice, setNotice] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // 比值总览打开状态持久化 (2026-12-30, owner: 刷新又回首页):
+  // refreshing while the overview is open reopens it (with its
+  // saved range + scroll, handled inside StyleRatioOverview).
+  // A fresh tap-open starts at its top; closing remembers closed.
+  const [ratioOverviewOpen, setRatioOverviewOpen] = useState(
+    () => readUiState().ratioOpen === true,
+  );
+  // The overview renders in flow in the main scroller (owner
+  // 2026-12-30: 往下划不动了 — the fixed overlay's own scroller
+  // froze on iPhone), so opening/closing swaps page content:
+  // remember the workbench scroll on open, put it back on close.
+  const wbScrollBeforeRatioRef = useRef<number | null>(null);
+  const openRatioOverview = useCallback(() => {
+    const scroller = document.querySelector<HTMLElement>("[data-generated-space-root]");
+    wbScrollBeforeRatioRef.current = scroller ? scroller.scrollTop : window.scrollY;
+    patchUiState({ ratioOpen: true, ratioScroll: 0 });
+    setRatioOverviewOpen(true);
+  }, []);
+  const closeRatioOverview = useCallback(() => {
+    patchUiState({ ratioOpen: false });
+    setRatioOverviewOpen(false);
+    const target =
+      wbScrollBeforeRatioRef.current ?? readUiState().scrollByView?.workbench ?? 0;
+    wbScrollBeforeRatioRef.current = null;
+    if (target > 0) {
+      window.requestAnimationFrame(() => {
+        restoreScrollPosition(
+          target,
+          () => document.querySelector<HTMLElement>("[data-generated-space-root]"),
+          () => {},
+        );
+      });
+    }
+  }, []);
+  // Warm the 比值总览 history in idle time so tapping the card
+  // paints both 16y charts instantly instead of waiting on the
+  // network (seed-first inside prefetchStyleRatioOverview).
+  useEffect(() => {
+    const id = window.setTimeout(() => prefetchStyleRatioOverview(queryClient), 1200);
+    return () => window.clearTimeout(id);
+  }, [queryClient]);
   const [draft, setDraft] = useState<Thresholds | null>(null);
   const [divValue, setDivValue] = useState("");
   const [divDate, setDivDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -2412,7 +2956,30 @@ export function WorkbenchView() {
   // 盘中实时层：15 秒轮询（可见时，回前台立即拉），标的池现价/
   // 矩阵全列/RSI预估/温度卡共用同一份报价。
   const liveQ = useLiveQuotes(dragUi != null);
-  const liveMap = liveQuoteMap(liveQ.data);
+  const liveData = liveQ.data;
+  const liveMap = useMemo(() => liveQuoteMap(liveData), [liveData]);
+  // Pool-only quote slice with identity preservation: ticks in
+  // non-pool quotes (ticker indices, temps, ratio legs) leave
+  // this map referentially unchanged, so the memoised matrix
+  // and pool/RSI cards skip rendering entirely.
+  const poolSymbolsKey = (wbData?.items ?? []).map((it) => it.symbol).join("|");
+  const poolLiveCacheRef = useRef<Map<string, LiveQuote>>(new Map());
+  const poolLiveMap = useMemo(() => {
+    const next = new Map<string, LiveQuote>();
+    for (const symbol of poolSymbolsKey ? poolSymbolsKey.split("|") : []) {
+      const q = liveMap.get(`wb:${symbol}`);
+      if (q) next.set(`wb:${symbol}`, q);
+    }
+    const prev = poolLiveCacheRef.current;
+    if (
+      prev.size === next.size &&
+      [...next.entries()].every(([k, v]) => prev.get(k) === v)
+    ) {
+      return prev;
+    }
+    poolLiveCacheRef.current = next;
+    return next;
+  }, [liveMap, poolSymbolsKey]);
   const liveSnapshotRef = useRef({ map: liveMap, markets: liveQ.data?.markets });
   liveSnapshotRef.current = { map: liveMap, markets: liveQ.data?.markets };
   const liveFor = (symbol: string) =>
@@ -2491,6 +3058,7 @@ export function WorkbenchView() {
     queryFn: () => api.getWorkbenchSearchIndex({}),
     staleTime: 30 * 60_000,
     refetchOnWindowFocus: false,
+    notifyOnChangeProps: ["data", "error"],
     initialData: indexSeed ? { entries: indexSeed.entries, builtAt: "" } : undefined,
     initialDataUpdatedAt: indexSeed?.at,
   });
@@ -2991,6 +3559,22 @@ export function WorkbenchView() {
     next.splice(to, 0, item.symbol);
     commitOrder(next);
   };
+  // Stable identities for the memoised PoolCards; refs always
+  // point at the latest closure so drag/keyboard logic is current.
+  const cardPointerRef = useRef(onCardPointerDown);
+  cardPointerRef.current = onCardPointerDown;
+  const cardKeyRef = useRef(onCardKeyDown);
+  cardKeyRef.current = onCardKeyDown;
+  const stableCardPointerDown = useCallback(
+    (item: WbItem, e: ReactPointerEvent<HTMLLIElement>) =>
+      cardPointerRef.current(item)(e),
+    [],
+  );
+  const stableCardKeyDown = useCallback(
+    (item: WbItem, e: ReactKeyboardEvent<HTMLLIElement>) =>
+      cardKeyRef.current(item)(e),
+    [],
+  );
   const displayItems: WbItem[] = dragUi
     ? dragUi.preview
         .map((s) => orderedItems.find((it) => it.symbol === s))
@@ -3088,6 +3672,15 @@ export function WorkbenchView() {
     dismissMut.mutate(signatures);
   };
 
+  const removeSymbol = useCallback(
+    (symbol: string) => {
+      setNotice("");
+      removeMut.mutate(symbol);
+    },
+    // removeMut identity is stable across renders in React Query.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
   const pickCandidate = (c: SearchCandidate) => {
     if (c.inPool || addMut.isPending) return;
     setRecents(
@@ -3107,6 +3700,20 @@ export function WorkbenchView() {
     addMut.mutate(query);
   };
 
+  // 比值总览 replaces the workbench content in flow (see
+  // openRatioOverview): same main scroller as every other page,
+  // no fixed overlay. Hooks above keep the 15s live poll running
+  // underneath, so the two legs stay current while it is open.
+  if (ratioOverviewOpen) {
+    return (
+      <StyleRatioOverview
+        chinext={liveMap.get("chinextidx")}
+        dividend={liveMap.get("csidividendidx")}
+        markets={liveQ.data?.markets}
+        onClose={closeRatioOverview}
+      />
+    );
+  }
   if (q.isPending) {
     // Brief skeleton (first visit only — later opens render the
     // local seed instantly): hero + search + pool cards + matrix.
@@ -3144,8 +3751,11 @@ export function WorkbenchView() {
   const visibleAlerts = data.alerts.filter((a) => !dismissedSet.has(alertSig(a, t)));
   const draftOrCurrent = draft ?? t;
 
+  // No entrance animation (2026-12-30, owner: 页面还是有刷新）:
+  // wb1-reveal replayed its rise+blur on every tab return /
+  // remount, reading as a page refresh.
   return (
-    <section aria-label="交易工作台" className="wb1 wb1-reveal" ref={wbSectionRef}>
+    <section aria-label="交易工作台" className="wb1" ref={wbSectionRef}>
       {/* No status pill row: the masthead carries 数据更新于 +
           盘中实时/最近报价 and the ticker names the open sessions,
           exactly where the test build puts them. 日线截至 lives on
@@ -3306,19 +3916,16 @@ export function WorkbenchView() {
             className={`mt-2.5 grid grid-cols-2 gap-2.5 min-[820px]:grid-cols-4 ${dragUi ? "wb-dragging cursor-grabbing" : ""}`}
           >
             {displayItems.map((item) => (
-              <PoolCard
+              <PoolCardMemo
                 key={item.symbol}
                 item={item}
                 live={liveFor(item.symbol)}
                 intraday={intradayFor(item.symbol)}
                 removing={removeMut.isPending}
                 dragPlaceholder={dragUi?.symbol === item.symbol}
-                onCardPointerDown={onCardPointerDown(item)}
-                onCardKeyDown={onCardKeyDown(item)}
-                onRemove={() => {
-                  setNotice("");
-                  removeMut.mutate(item.symbol);
-                }}
+                onCardPointerDown={stableCardPointerDown}
+                onCardKeyDown={stableCardKeyDown}
+                onRemove={removeSymbol}
               />
             ))}
           </ul>
@@ -3352,12 +3959,12 @@ export function WorkbenchView() {
                 style={{ borderRadius: 16, filter: "drop-shadow(0 28px 44px rgb(0 0 0 / 0.45))" }}
               >
                 <ul>
-                  <PoolCard
+                  <PoolCardMemo
                     item={dragItem}
                     live={liveFor(dragItem.symbol)}
                     intraday={intradayFor(dragItem.symbol)}
                     removing={false}
-                    onRemove={() => {}}
+                    onRemove={removeSymbol}
                   />
                 </ul>
               </div>
@@ -3382,220 +3989,16 @@ export function WorkbenchView() {
         </p>
       ) : null}
 
-      {/* 02 收益全景矩阵 */}
-      <SectionTitle
-        index="02"
-        title="收益全景矩阵"
-        right={
-          sortCol ? (
-            <button
-              type="button"
-              onClick={() => setSortCol(null)}
-              className="rounded-full border border-[var(--border-soft)] bg-[var(--veil)] px-2.5 py-1 text-[11px] font-medium text-[var(--dim)] transition hover:text-[var(--text)]"
-            >
-              恢复标的池顺序
-            </button>
-          ) : (
-            <span>点列头排序</span>
-          )
-        }
+      <MatrixSectionMemo
+        items={data.items}
+        orderedItems={orderedItems}
+        liveMap={poolLiveMap}
+        markets={liveData?.markets}
+        sortCol={sortCol}
+        sortDesc={sortDesc}
+        setSortCol={setSortCol}
+        setSortDesc={setSortDesc}
       />
-      <div className="wb1-gborder wb1-flash -mx-3 mt-4 overflow-hidden px-1.5 pb-2 pt-2 min-[820px]:mx-0">
-        {/* CSS grid, not <table>: iOS Safari mis-sizes percentage
-            colgroups under table-fixed, which squeezed the return
-            columns off the card edge (owner screenshot 2026-12-24).
-            fr columns hold on every engine; short names keep the
-            first column narrow enough for 现价 + six return
-            columns to sit complete on phones, test-build style. */}
-        {data.items.length > 0 ? (
-          <div role="table" aria-label="收益全景矩阵" className="tabular-nums">
-            <div
-              role="row"
-              className="grid grid-cols-[minmax(0,1.6fr)_repeat(8,minmax(0,1fr))] items-end border-b border-[var(--wb1-line)] text-xs text-[var(--faint)] sm:grid-cols-[minmax(0,2.2fr)_repeat(8,minmax(0,1fr))]"
-            >
-              <div role="columnheader" className="pb-2 pl-2.5 pt-2.5 font-medium sm:pb-2.5 sm:pl-3.5 sm:pt-3">
-                标的
-              </div>
-              <div role="columnheader" className="pb-2 pr-1 pt-2.5 text-right font-medium sm:pb-2.5 sm:pt-3">
-                现价
-              </div>
-              {MATRIX_COLS.map((c) => (
-                <div
-                  key={c.key}
-                  role="columnheader"
-                  aria-sort={sortCol === c.key ? (sortDesc ? "descending" : "ascending") : undefined}
-                  className="min-w-0 pr-0.5 last:pr-1.5 sm:pr-2 sm:last:pr-3"
-                >
-                  <button
-                    type="button"
-                    aria-label={`按${c.label}排序`}
-                    onClick={() => {
-                      if (sortCol === c.key && sortDesc) setSortDesc(false);
-                      else if (sortCol === c.key) setSortCol(null);
-                      else {
-                        setSortCol(c.key);
-                        setSortDesc(true);
-                      }
-                    }}
-                    className={`flex w-full items-center justify-end gap-[3px] whitespace-nowrap px-0 py-1.5 text-[10px] transition-colors hover:text-[var(--text)] sm:text-xs ${sortCol === c.key ? "font-[650] text-[var(--wb1-gold-hi)]" : ""}`}
-                  >
-                    {c.label}
-                    {sortCol === c.key ? (
-                      <span aria-hidden className="text-[9px] text-[var(--gold)]">
-                        {sortDesc ? "▼" : "▲"}
-                      </span>
-                    ) : null}
-                  </button>
-                </div>
-              ))}
-            </div>
-              {(() => {
-                const valueOf = (item: WbItem, col: MatrixCol): number | null => {
-                  const q = liveFor(item.symbol);
-                  if (q && intradayFor(item.symbol)) {
-                    // 昨日 = source change print when present
-                    // (futures settle caliber included).
-                    if (col === "d1" && q.changePct != null) return q.changePct;
-                    // Every other column rolls too (2026-12-24):
-                    // live price on the 前复权 caliber against the
-                    // server-supplied base close for that column.
-                    const base = item.bases?.[col];
-                    if (base != null && base > 0 && item.adjRatio != null && item.adjRatio > 0) {
-                      return Math.round(((q.price * item.adjRatio) / base - 1) * 10000) / 100;
-                    }
-                  }
-                  return item.returns[col] ?? null;
-                };
-                const rows = [...orderedItems];
-                if (sortCol) {
-                  rows.sort((a, b) => {
-                    const va = valueOf(a, sortCol) ?? -Infinity;
-                    const vb = valueOf(b, sortCol) ?? -Infinity;
-                    return sortDesc ? vb - va : va - vb;
-                  });
-                }
-                const extremes = new Map<MatrixCol, { max: number; min: number; maxAbs: number }>();
-                for (const c of MATRIX_COLS) {
-                  const vals = orderedItems
-                    .map((it) => valueOf(it, c.key))
-                    .filter((v): v is number => v != null);
-                  if (vals.length > 1)
-                    extremes.set(c.key, {
-                      max: Math.max(...vals),
-                      min: Math.min(...vals),
-                      maxAbs: Math.max(...vals.map((v) => Math.abs(v)), 0.01),
-                    });
-                }
-                return rows.map((item) => {
-                  const q = liveFor(item.symbol);
-                  const intraday = intradayFor(item.symbol);
-                  return (
-                    <div
-                      key={item.symbol}
-                      role="row"
-                      className="grid grid-cols-[minmax(0,1.6fr)_repeat(8,minmax(0,1fr))] items-center border-b border-[var(--border-soft)] transition-colors last:border-0 hover:bg-[var(--veil)] sm:grid-cols-[minmax(0,2.2fr)_repeat(8,minmax(0,1fr))]"
-                    >
-                      <div role="cell" className="min-w-0 py-[11px] pl-2.5 pr-0.5 sm:py-[13px] sm:pl-3.5 sm:pr-1">
-                        <div
-                          className="truncate text-[12px] font-[620] leading-[1.3] text-[var(--text)] sm:text-[13.5px]"
-                          title={item.name}
-                        >
-                          {matrixName(item)}
-                        </div>
-                        <div
-                          className="wb1-num mt-0.5 truncate text-[9.5px] text-[var(--faint)] sm:text-[11px]"
-                          title={item.date ? `${item.displayCode} · ${item.date}` : undefined}
-                        >
-                          <span className="sm:hidden">{item.displayCode.split(".")[0]}</span>
-                          <span className="hidden sm:inline">
-                            {item.displayCode}
-                            {item.date ? ` · ${item.date.slice(5)}` : " · 待刷新"}
-                          </span>
-                        </div>
-                      </div>
-                      <div role="cell" className="min-w-0 py-[11px] pr-1 text-right sm:py-[13px]">
-                        <FlashNumber
-                          value={q?.price ?? item.close}
-                          text={priceText(q?.price ?? item.close)}
-                          className={`wb1-num block truncate text-[9px] font-semibold tracking-[-0.08em] sm:text-sm sm:tracking-normal ${priceCls(valueOf(item, "d1"))}`}
-                        />
-                        <span
-                          className={`mt-1 flex items-center justify-end gap-1 text-[10px] font-[650] ${intraday ? "wb1-live-text-on" : "text-[var(--faint)]"}`}
-                          title={
-                            q
-                              ? intraday
-                                ? `盘中实时 ${liveTimeText(q.quoteTime)}`
-                                : `最近价 ${liveTimeText(q.quoteTime)}`
-                              : item.date
-                                ? `${item.date} 收盘`
-                                : undefined
-                          }
-                        >
-                          <span
-                            aria-hidden
-                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${intraday ? "wb1-live-dot-on animate-pulse" : "bg-[var(--faint)]"}`}
-                          />
-                          <span className="wb1-num">
-                            {q ? liveTimeText(q.quoteTime) : item.date ? item.date.slice(5) : "—"}
-                          </span>
-                        </span>
-                      </div>
-                      {MATRIX_COLS.map((c) => {
-                        const v = valueOf(item, c.key);
-                        const ex = extremes.get(c.key);
-                        const isExtreme = v != null && ex != null && (v === ex.max || v === ex.min);
-                        return (
-                          <div
-                            key={c.key}
-                            role="cell"
-                            className="min-w-0 py-[11px] pr-0.5 text-right last:pr-1.5 sm:py-[13px] sm:pr-2 sm:last:pr-3"
-                          >
-                            <span
-                              className={`wb1-num block truncate text-[9px] tracking-[-0.08em] sm:text-sm sm:tracking-normal ${moveCls(v)} ${
-                                isExtreme ? "font-bold" : "font-medium"
-                              }`}
-                              title={pctText(v)}
-                            >
-                              <span className="sm:hidden">{pctText1(v)}</span>
-                              <span className="hidden sm:inline">{pctText(v)}</span>
-                              {intraday ? (
-                                <span className="ml-0.5 hidden align-super text-[8px] opacity-70 sm:inline">盘中</span>
-                              ) : null}
-                            </span>
-                            <span
-                              aria-hidden
-                              className={`mt-[5px] block h-[3px] rounded-sm bg-current ${moveCls(v)} ${isExtreme ? "opacity-80" : "opacity-55"}`}
-                              style={{
-                                width: `${v != null && ex ? Math.max(6, (Math.abs(v) / ex.maxAbs) * 100) : 0}%`,
-                                marginLeft: "auto",
-                              }}
-                            />
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                });
-              })()}
-          </div>
-        ) : (
-          <p className="px-5 py-10 text-center text-sm text-[var(--dim)]">标的池为空，矩阵暂无数据。</p>
-        )}
-        <div className="px-3.5 pb-1 pt-2.5 text-xs text-[var(--faint)]">
-          <p>
-            前复权收盘口径 · 红涨绿跌只染数字
-            {data.items.some((it) => intradayFor(it.symbol)) ? " · 全列盘中滚动" : ""}
-          </p>
-          <details className="mt-1">
-            <summary className="min-h-0 cursor-pointer py-0.5 text-[11px] leading-5">口径说明</summary>
-            <p className="mt-1 leading-relaxed">
-              区间涨跌按前复权收盘价（Yahoo adjclose，分红拆股已调整），期货按主力连续合约拼接价（国内东财主连、国际 Yahoo 连续）；昨日 = 上一交易日，近一周/一月/三月/半年/一年 =
-              7/30/91/182/365 天前最近交易日至今，今年 = 上年末最后一个交易日收盘至今。盘中时段现价与全部区间列按实时报价滚动（现价折前复权口径对各列基准收盘）并标注「盘中」，收盘后自动回到收盘口径；每列最优/最差加粗，默认跟随标的池顺序。手机端区间数字显示一位小数，完整值见桌面端。
-            </p>
-          </details>
-        </div>
-      </div>
-
       {/* 03 市场温度 */}
       <SectionTitle index="03" title="市场温度" right={<span>情绪与波动</span>} />
       {/* Four symmetric cards: 2x2 on phones, 4 equal columns
@@ -3604,7 +4007,7 @@ export function WorkbenchView() {
         {data.temps.map((temp) => {
           const live = liveMap.get(temp.key);
           return (
-            <TempCard
+            <TempCardMemo
               key={temp.key}
               temp={overlayTemp(temp, live)}
               thresholds={t}
@@ -3613,15 +4016,28 @@ export function WorkbenchView() {
           );
         })}
       </div>
-
+      {/* 创业板/中证红利比值 (2026-12-29, preview A): full-row
+          style-rotation observation under the four cards, riding
+          the same 15s live poll — no extra refresh control. */}
+      <StyleRatioCardMemo
+        chinext={liveMap.get("chinextidx")}
+        dividend={liveMap.get("csidividendidx")}
+        markets={liveQ.data?.markets}
+        onOpen={openRatioOverview}
+      />
       {/* 04 指数温度 (2026-12-25, synced from the daily-market
           email): four cards, single column on phones, two across
           on desktop. Daily snapshot from getWorkbench — no manual
           fetch button, the background refresh keeps it current. */}
-      <SectionTitle index="04" title="指数温度" right={<span>每日收盘更新</span>} />
+      <SectionTitle index="04" title="指数温度" right={<span>每日收盘更新 · 伯克希尔B盘中折算</span>} />
       <div className="mt-4 grid grid-cols-1 gap-3 min-[820px]:grid-cols-2">
         {(data.indexTemps ?? []).map((card) => (
-          <IndexTempCard key={card.key} card={card} />
+          <IndexTempCardMemo
+            key={card.key}
+            card={card}
+            live={card.key === "brkb" ? liveMap.get("brkb") : undefined}
+            markets={liveData?.markets}
+          />
         ))}
       </div>
 
@@ -3630,7 +4046,7 @@ export function WorkbenchView() {
       {data.items.length > 0 ? (
         <div className="mt-4 grid grid-cols-2 gap-3 min-[820px]:grid-cols-4">
           {orderedItems.map((item) => (
-            <RsiCard
+            <RsiCardMemo
               key={item.symbol}
               item={item}
               live={liveFor(item.symbol)}
@@ -3828,12 +4244,16 @@ export function WorkbenchView() {
 
       <p className="mt-[52px] border-t border-[var(--border-soft)] pt-5 text-[12.5px] leading-[1.8] text-[var(--faint)]">
         <span className="font-[650] text-[var(--gold)]">数据来源与频率</span>：盘中现价来自东方财富 push2、Yahoo Finance 与新浪财经（COMEX 金/银、WTI 原油国际期货实时价，Yahoo 该类报价延时约 10 分钟故以新浪为准）实时报价（页面打开时 15 秒轮询、回前台立即拉，后台每 2 分钟刷新并检查阈值，非交易时段降频并标注休市与下次开盘）；
-        标的池日线来自 Yahoo Finance（前复权 adjclose），国内期货主力连续来自东方财富、国际期货为 Yahoo 连续合约，名称联想经东方财富搜索；VIX / VXN 为 CBOE 波动率指数盘中报价，90日高低按日线盘中极值（行情软件口径）；CNN 恐惧贪婪来自 CNN Business
+        标的池日线来自 Yahoo Finance（前复权 adjclose），国内期货主力连续来自东方财富、国际期货为 Yahoo 连续合约，名称联想经东方财富搜索；VIX 为 CBOE 波动率指数新浪实时报价（Yahoo 该指数延时约 15 分钟故以新浪为准）、VXN 为 Yahoo 报价（延时约 15 分钟，卡面标报价时刻），90日高低按日线盘中极值（行情软件口径）；CNN 恐惧贪婪来自 CNN Business
         官方数据端点盘中更新（源站节奏，90日高低为收盘口径）；南方基金红利温度计为官方小程序接口值（NQ078 当前温度与估值/拥挤/情绪分项 + OC065 历史序列，双源一致性校验），官方每日收盘后更新（收盘后加密检查直至当日值落地）、不做盘中伪装。
         矩阵区间基准为收盘价、盘中全列随现价滚动；周K RSI 主值按完整周收盘，盘中预估单独标注。指数温度四卡与每日邮件同口径：标普500/纳斯达克100 以 12 月 24
         日图数据为基准、按指数最新收盘折算 PE/远期PE/当前回撤（分位与参考本轮回撤为基准值），红利低波取蛋卷 CSIH30269 每日估值与周频 PE
-        历史分位、回撤按 515450 收盘价，伯克希尔B 按 BRK.B 收盘价与 TTM EPS 35.82 计算；四卡每日后台自动更新，页面打开直接显示最近一次结果。本页是数据分析工具，不构成投资建议。
+        历史分位、回撤按 515450 收盘价，伯克希尔B 按 BRK.B 价格与 TTM EPS 35.82 计算（盘中随 BRK.B 实时价折算，卡面标盘中时刻）；四卡每日后台自动更新，页面打开直接显示最近一次结果。本页是数据分析工具，不构成投资建议。
       </p>
     </section>
   );
 }
+
+// Memoised: App-level re-renders (masthead clock, tab shell) never
+// cascade into the workbench; only its own query data moves it.
+export const WorkbenchView = memo(WorkbenchViewInner);

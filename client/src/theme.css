@@ -220,22 +220,9 @@ html.theme-anim body * {
   }
 }
 
-/* Live price tick flash: a brief directional tint when a polled
-   quote actually moves. The 100% frame omits color on purpose:
-   the missing keyframe is built from the element's own colour,
-   so the flash settles back into the headline's 涨跌 colour
-   （红涨绿跌 / 平盘中性， 2026-12-24) instead of snapping to
-   --text first. */
-@keyframes wb-flash-up {
-  0% { color: var(--up); text-shadow: 0 0 14px color-mix(in srgb, var(--up) 55%, transparent); }
-  100% { text-shadow: none; }
-}
-@keyframes wb-flash-down {
-  0% { color: var(--down); text-shadow: 0 0 14px color-mix(in srgb, var(--down) 55%, transparent); }
-  100% { text-shadow: none; }
-}
-.wb-flash-up { animation: wb-flash-up 900ms ease-out; }
-.wb-flash-down { animation: wb-flash-down 900ms ease-out; }
+/* Live ticks update silently (2026-12-30, owner: 你怎么还会自动
+   刷新）: no direction flash/glow on polled numbers — only the
+   changed digit text itself moves. */
 
 /* Skeleton shimmer (first visit only; later opens paint the seed). */
 @keyframes wb-shimmer {
@@ -331,6 +318,20 @@ html.theme-anim body * {
   --idx-orange: #f59e4c;
   --idx-purple: #b79aff;
   --idx-blue: #5b93ff;
+  /* 比值总览两张16年图 (2026-12-29, owner: 完全按原图改):
+     poster style — 米白底 / 红竖条标题 / 红副标题 / 极淡周期
+     底纹 / 细红绿折线. Dark keeps the same layout on deep navy. */
+  --sr-bg: #0b1220;
+  --sr-title: #eef2f8;
+  --sr-sub: #ff7a5c;
+  --sr-up: #ff7a5c;
+  --sr-down: #2fd39b;
+  --sr-axis: #8b98ad;
+  --sr-grid: rgb(167 179 198 / 0.13);
+  --sr-divider: rgb(167 179 198 / 0.2);
+  --sr-shade-up: rgb(255 122 92 / 0.07);
+  --sr-shade-down: rgb(47 211 155 / 0.07);
+  --sr-dash: rgb(167 179 198 / 0.28);
 }
 :root[data-theme="classic"] .wb1 {
   --wb1-bg: #f3eee3;
@@ -377,6 +378,17 @@ html.theme-anim body * {
   --idx-orange: #d96f16;
   --idx-purple: #6d3fc0;
   --idx-blue: #2f6fed;
+  --sr-bg: #fefbf7;
+  --sr-title: #1f2937;
+  --sr-sub: #c0392b;
+  --sr-up: #c0392b;
+  --sr-down: #0e7a5f;
+  --sr-axis: #8a8a8a;
+  --sr-grid: rgb(31 41 55 / 0.08);
+  --sr-divider: #e7ded2;
+  --sr-shade-up: rgb(192 57 43 / 0.055);
+  --sr-shade-down: rgb(14 122 95 / 0.055);
+  --sr-dash: rgb(31 41 55 / 0.18);
 }
 /* Cards: flat panel, gold hairline fading in from the top edge. */
 .wb1 .wb-card {
@@ -439,8 +451,11 @@ html.theme-anim body * {
    at its original values. It renders only while the workbench
    tab is active; every other tab keeps the console shell.
    .wb1-page carries the test build's body ground: navy glow +
-   bg2 gradient (::before, fixed) and the fading dot grid
-   (::after, fixed, masked out by 420px). */
+   bg2 gradient (::before) and the fading dot grid (::after,
+   masked out by 420px). Absolute, not fixed (2026-12-30,
+   owner: 页面还是有刷新）: fixed full-screen layers repaint /
+   flicker on iOS while scrolling under live re-renders; the
+   ground is a top-of-page treatment and scrolls away. */
 .wb1-page {
   position: relative;
   background: var(--wb1-bg);
@@ -448,7 +463,7 @@ html.theme-anim body * {
 }
 .wb1-page::before {
   content: "";
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 0;
   pointer-events: none;
@@ -458,7 +473,7 @@ html.theme-anim body * {
 }
 .wb1-page::after {
   content: "";
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 0;
   pointer-events: none;
@@ -468,11 +483,12 @@ html.theme-anim body * {
   -webkit-mask-image: linear-gradient(180deg, #000 0, transparent 420px);
   mask-image: linear-gradient(180deg, #000 0, transparent 420px);
 }
-/* progressive-blur top veil (test build): three backdrop-blur
-   layers with stepped masks + a ground-colour fade. Header
+/* Top veil (test build ground fade). The three backdrop-blur
+   layers are gone (2026-12-30, owner: 页面还是有刷新）:
+   backdrop-filter over scrolling content repaints/flickers on
+   iOS; the ground-colour fade alone reads the same. Header
    content sits above it (z-41 in markup). Absolute, not fixed
-   (2026-12-24 owner: 往下滑后不要上面的滑动条了）— the veil and
-   the ticker scroll away with the page, nothing sticks. */
+   — the veil and the ticker scroll away with the page. */
 .wb1-topblur {
   position: absolute;
   inset: 0 0 auto 0;
@@ -480,25 +496,7 @@ html.theme-anim body * {
   z-index: 40;
   pointer-events: none;
 }
-.wb1-topblur i { position: absolute; inset: 0; display: block; }
-.wb1-topblur i:nth-child(1) {
-  backdrop-filter: blur(1px);
-  -webkit-backdrop-filter: blur(1px);
-  -webkit-mask-image: linear-gradient(to top, transparent 55%, #000 78%);
-  mask-image: linear-gradient(to top, transparent 55%, #000 78%);
-}
-.wb1-topblur i:nth-child(2) {
-  backdrop-filter: blur(3px);
-  -webkit-backdrop-filter: blur(3px);
-  -webkit-mask-image: linear-gradient(to top, transparent 68%, #000 88%, #000);
-  mask-image: linear-gradient(to top, transparent 68%, #000 88%, #000);
-}
-.wb1-topblur i:nth-child(3) {
-  backdrop-filter: blur(7px);
-  -webkit-backdrop-filter: blur(7px);
-  -webkit-mask-image: linear-gradient(to top, transparent 80%, #000 96%);
-  mask-image: linear-gradient(to top, transparent 80%, #000 96%);
-}
+.wb1-topblur i { display: none; }
 .wb1-topblur::after {
   content: "";
   position: absolute;
@@ -506,18 +504,25 @@ html.theme-anim body * {
   background: linear-gradient(180deg, var(--wb1-bg) 8%, transparent 92%);
   opacity: 0.82;
 }
-/* Marquee ticker (test build): edge-faded strip, the track loops
-   at 46s and pauses on hover / touch / focus. Not sticky
-   (2026-12-24 owner: 往下滑后不要上面的滑动条了）— it lives at
-   the top of the page and scrolls away like everything else. */
+/* Marquee ticker (test build): edge-faded strip, pauses on
+   hover / touch / focus, not sticky — it lives at the top of
+   the page and scrolls away like everything else. Motion is
+   JS-driven in pixel offset (WbTicker rAF, 2026-12-30, owner:
+   页面还是有刷新）: the old CSS translateX(-50%) loop jumped
+   whenever a 15s poll changed tick text widths, because the
+   % is taken of the new track width. Pixel offset is
+   preserved across data swaps, so digits change in place and
+   the strip never lurches. No backdrop-filter either (iOS
+   repaint flicker); the strip ground is near-solid. Height is
+   reserved so the strip's first data landing never pushes
+   the page down. */
 .wb1-ticker {
   position: relative;
   margin-top: 12px;
+  min-height: 37px;
   padding: 8px 0;
   border-block: 1px solid var(--border-soft);
   background: var(--wb1-ticker-bg);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   overflow: hidden;
   -webkit-mask-image: linear-gradient(90deg, transparent, #000 4%, #000 96%, transparent);
   mask-image: linear-gradient(90deg, transparent, #000 4%, #000 96%, transparent);
@@ -525,14 +530,8 @@ html.theme-anim body * {
 .wb1-ticker-track {
   display: flex;
   width: max-content;
-  animation: wb1-tick 46s linear infinite;
+  will-change: transform;
 }
-.wb1-ticker:hover .wb1-ticker-track,
-.wb1-ticker:active .wb1-ticker-track,
-.wb1-ticker:focus-within .wb1-ticker-track {
-  animation-play-state: paused;
-}
-@keyframes wb1-tick { to { transform: translateX(-50%); } }
 .wb1-tick {
   display: flex;
   align-items: baseline;
@@ -542,7 +541,6 @@ html.theme-anim body * {
   white-space: nowrap;
   font-size: 13px;
 }
-@keyframes wb1-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .wb1-live-dot {
   width: 6px;
   height: 6px;
@@ -550,7 +548,6 @@ html.theme-anim body * {
   background: var(--down);
   align-self: center;
   box-shadow: 0 0 0 3px var(--wb1-glow);
-  animation: wb1-pulse 2.2s infinite;
 }
 
 /* Prominent live-status pill on workbench cards (2026-12-24,
@@ -566,7 +563,6 @@ html.theme-anim body * {
   background: #2fd39b;
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--down) 28%, transparent),
     0 0 10px color-mix(in srgb, var(--down) 80%, transparent);
-  animation: wb1-pulse 1.6s ease-in-out infinite;
 }
 .wb1-live-pill-off {
   background: var(--chip-bg);
@@ -650,13 +646,97 @@ html.theme-anim body * {
 :root[data-theme="classic"] .wb1-badge--extreme-cold { --badge-c: #0e7a63; }
 :root[data-theme="classic"] .wb1-badge--none { --badge-c: #8a7a63; }
 
+/* ---- 比值总览 reference-page palette (2026-12-30, owner:
+   按他的完整复制）: light grey ground, white cards, navy
+   conclusion card, blue ratio line — the reference page's own
+   colours in classic; dark keeps the same structure on the
+   workbench navy. Scoped to .srx so nothing else moves. */
+.srx {
+  --srx-bg: #0a0e13;
+  --srx-card: #101a2c;
+  --srx-border: rgb(167 179 198 / 0.14);
+  --srx-text: #eef2f8;
+  --srx-dim: #a7b3c6;
+  --srx-faint: #6b7a90;
+  --srx-blue: #5b93ff;
+  --srx-blue-fill: rgb(91 147 255 / 0.12);
+  --srx-up: #ff7a5c;
+  --srx-down: #2fd39b;
+  --srx-amber-bg: rgb(245 158 76 / 0.16);
+  --srx-amber-text: #f5b26b;
+  --srx-code-bg: rgb(91 147 255 / 0.16);
+  --srx-code-text: #8db4ff;
+  --srx-grid: rgb(167 179 198 / 0.1);
+  --srx-axis: #7d8ca3;
+  --srx-seg-bg: rgb(167 179 198 / 0.1);
+  --srx-seg-active: #1c2c47;
+  --srx-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  --srx-navy-a: #0b1a2e;
+  --srx-navy-b: #122a47;
+  --srx-navy-text: #f8fafc;
+  --srx-navy-dim: #a9bccd;
+  --srx-navy-faint: #7e93ab;
+  --srx-pill-buy-bg: rgb(220 38 38 / 0.18);
+  --srx-pill-buy-text: #ff9d8a;
+  --srx-pill-sell-bg: rgb(37 99 235 / 0.22);
+  --srx-pill-sell-text: #8db4ff;
+  --srx-table-head: rgb(167 179 198 / 0.07);
+}
+:root[data-theme="classic"] .srx {
+  --srx-bg: #f3f4f6;
+  --srx-card: #ffffff;
+  --srx-border: #e5e7eb;
+  --srx-text: #111827;
+  --srx-dim: #6b7280;
+  --srx-faint: #9ca3af;
+  --srx-blue: #2563eb;
+  --srx-blue-fill: rgb(37 99 235 / 0.07);
+  --srx-up: #dc2626;
+  --srx-down: #059669;
+  --srx-amber-bg: #fef3c7;
+  --srx-amber-text: #b45309;
+  --srx-code-bg: #dbeafe;
+  --srx-code-text: #1d4ed8;
+  --srx-grid: #eef0f3;
+  --srx-axis: #9ca3af;
+  --srx-seg-bg: #f3f4f6;
+  --srx-seg-active: #ffffff;
+  --srx-shadow: 0 1px 2px rgb(17 24 39 / 0.04);
+  --srx-navy-a: #0a1729;
+  --srx-navy-b: #112740;
+  --srx-navy-text: #f8fafc;
+  --srx-navy-dim: #b3c2d4;
+  --srx-navy-faint: #8499b1;
+  --srx-pill-buy-bg: #fee2e2;
+  --srx-pill-buy-text: #b91c1c;
+  --srx-pill-sell-bg: #dbeafe;
+  --srx-pill-sell-text: #1d4ed8;
+  --srx-table-head: #f8fafc;
+}
+.srx-card {
+  border: 1px solid var(--srx-border);
+  border-radius: 12px;
+  background: var(--srx-card);
+  box-shadow: var(--srx-shadow);
+}
+/* Chart areas (2026-12-30, owner: 长按图表弹出拷贝/查询菜单）:
+   long-pressing a chart must scrub / scroll, never start iOS
+   text selection. Descendant rule included because the axis /
+   marker labels are SVG <text> nodes. */
+.srx-chart,
+.srx-chart * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .wb-rise, .wb-skeleton, .wb-flash-up, .wb-flash-down, .wb-drag-lift, .wb1-reveal {
+  .wb-rise, .wb-skeleton, .wb-drag-lift, .wb1-reveal {
     animation: none;
   }
   .wb1-flash::after { display: none; }
   .wb1-ticker { overflow-x: auto; }
-  .wb1-ticker-track, .wb1-live-dot, .wb1-live-pill-on .wb1-live-pill-dot { animation: none; }
+  .wb1-ticker-track { animation: none; }
   .wb-card-hover, .wb1-badge { transition: none; }
   .wb-card-hover:hover { transform: none; }
   html.theme-anim body,

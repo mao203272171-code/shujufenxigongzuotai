@@ -1278,7 +1278,9 @@ export async function wbTemps(ctx: Ctx): Promise<WbTemp[]> {
     return {
       value: q.price,
       date: q.quoteTime ? bjDateTimeText(new Date(q.quoteTime)) : fallback.date,
-      source: `${q.source} · 盘中实时`,
+      // VXN has no real-time leg (Yahoo ^VXN lags ~15min; Sina
+      // carries VIX only) — never call its print 盘中实时.
+      source: key === "vxn" ? `${q.source} · 延时约15分钟` : `${q.source} · 盘中实时`,
       live: true,
     };
   };
@@ -1357,11 +1359,11 @@ export async function wbTemps(ctx: Ctx): Promise<WbTemp[]> {
         date: o.date,
         status: o.value != null ? vxnStatus(o.value) : "暂无数据",
         source: o.source,
-        note: "纳指100期权隐含波动率，常态高于 VIX 约 5–8 点，买入参考 40；与 VIX 同处高位 = 恐慌共振买点。",
+        note: "纳指100期权隐含波动率，常态高于 VIX 约 5–8 点，买入参考 40；与 VIX 同处高位 = 恐慌共振买点。无实时源，Yahoo 报价延时约 15 分钟，卡面标报价时刻。",
         sub: null,
         history: vxnHist.values,
         historyFrom: vxnHist.from,
-        freq: "盘中实时（页面15秒轮询 · 后台2分钟）",
+        freq: "延时约15分钟（Yahoo · 页面15秒轮询）",
         live: o.live,
         rangeHigh: extremes.vxn?.high ?? null,
         rangeLow: extremes.vxn?.low ?? null,
@@ -2265,6 +2267,13 @@ function dividendConsensus(
   readings: DivReading[],
 ): { value: number; date: string; kept: DivReading[] } | null {
   if (readings.length === 0) return null;
+  // Same-date only (2026-12-31 deep test): when one endpoint
+  // publishes today's print before the other, median-ing across
+  // dates fabricates a value that is neither day's print and
+  // stamps it with the newer date. The newest date wins; older
+  // readings are simply yesterday's value, not a cross-check.
+  const newest = readings.reduce((m, r) => (r.date > m ? r.date : m), "");
+  readings = readings.filter((r) => r.date === newest);
   const sorted = [...readings].sort((a, b) => a.value - b.value);
   const mid = Math.floor(sorted.length / 2);
   const median =
@@ -2446,7 +2455,12 @@ export async function maybeRefreshDividendAfterClose(ctx: Ctx): Promise<string> 
   const minutes = Number(bj.slice(11, 13)) * 60 + Number(bj.slice(14, 16));
   const dow = new Date(`${today}T00:00:00Z`).getUTCDay();
   if (dow === 0 || dow === 6) return "";
-  if (minutes < 15 * 60 + 5 || minutes > 19 * 60 + 30) return "";
+  // Window to 21:30 (was 19:30): on 2026-12-30 the official
+  // print still had not landed by 22:45, so the encrypted
+  // post-close checks must keep running into the evening
+  // instead of giving up and leaving yesterday's value up
+  // until the next hourly stage.
+  if (minutes < 15 * 60 + 5 || minutes > 21 * 60 + 30) return "";
   if (Date.now() - lastDividendAttemptAt < 5 * 60_000) return "";
   const db = ctx.db<typeof schema>();
   const rows = await db
@@ -2572,7 +2586,12 @@ export async function stageWorkbench(ctx: Ctx, _rebuild: boolean, mode: StageMod
     // Fast core round: a slow SMTP/webhook channel must not hold the
     // core layer hostage — dispatch continues in the background
     // (cooldown log still written by the dispatch itself).
-    const dispatchPromise = dispatchWbAlerts(ctx, alerts, "alert");
+    // 0 项触发绝不发送（dispatchWbAlerts 内也有同款守卫；这里与
+    // live / 立即检查两个调用方保持一致，不进发送通道）。
+    const dispatchPromise =
+      alerts.length > 0
+        ? dispatchWbAlerts(ctx, alerts, "alert")
+        : Promise.resolve<WbDispatch[]>([]);
     const dispatches = fast
       ? await Promise.race([
           dispatchPromise,
@@ -3148,15 +3167,37 @@ type WbDispatch = {
 };
 
 /** Dispatch triggered alerts over enabled+configured channels.
+ *  Zero triggered alerts never send (2026-12-31 owner report: a
+ *  00:45 Bark push titled 「阈值提醒 · 0 项触发（）」— the old code
+ *  only ran the cooldown filter when alerts.length > 0 and then
+ *  fell through to the send with an empty fresh list; the hourly
+ *  workbench stage was the one caller that did not guard).
  *  Cooldown: same (channel, metric, level) with an ok log inside
- *  cooldownHours is not resent. One combined message per channel;
- *  one log row per included metric so cooldowns stay per-metric. */
+ *  cooldownHours is not resent, with a 30-minute floor even when
+ *  cooldownHours is 0; a failed attempt also backs off for
+ *  30 minutes (2026-12-31 deep test: Bark timeouts retried
+ *  every 2-minute live round indefinitely — log spam, and a
+ *  timed-out request may still have delivered the critical
+ *  alarm, so blind retries can ring the phone repeatedly).
+ *  The cooldown is claimed BEFORE sending: one atomic
+ *  INSERT…WHERE NOT EXISTS per metric writes the log row first
+ *  (status ok, detail 发送中）, and the send result updates that
+ *  row afterwards. The old read-cooldown → send → log order let
+ *  two overlapping rounds (2-minute live cron vs hourly
+ *  workbench stage / manual check) both pass the cooldown read
+ *  before either logged, so VIX ≤15.45 pushed twice a minute
+ *  apart on 2026-12-30 23:19/23:20 while 红利/VXN, logged at
+ *  23:16, were correctly cooled. A claim row left at 发送中 by a
+ *  crashed send still cools the metric — anti-spam wins.
+ *  One combined message per channel; one log row per included
+ *  metric so cooldowns stay per-metric. */
 export async function dispatchWbAlerts(
   ctx: Ctx,
   alerts: WbAlert[],
   kind: "alert" | "test",
   testChannel?: WbChannel,
 ): Promise<WbDispatch[]> {
+  if (kind === "alert" && alerts.length === 0) return [];
   const cfg = await wbAlertConfig(ctx);
   const channels: WbChannel[] = testChannel ? [testChannel] : ["bark", "email", "sms", "voice"];
   const out: WbDispatch[] = [];
@@ -3173,31 +3214,51 @@ export async function dispatchWbAlerts(
       out.push({ channel, label, status: "skipped", detail: "通道配置不完整，未发送" });
       continue;
     }
+    const targetMasked = wbMaskTarget(channel, cfg, secret);
     let fresh = alerts;
-    if (kind === "alert" && cfg.cooldownHours > 0 && alerts.length > 0) {
-      const since = new Date(Date.now() - cfg.cooldownHours * 3600000).toISOString();
-      const recent = await db
-        .select()
-        .from(schema.workbenchAlertLog)
-        .where(
-          and(
-            eq(schema.workbenchAlertLog.channel, channel),
-            eq(schema.workbenchAlertLog.kind, "alert"),
-            eq(schema.workbenchAlertLog.status, "ok"),
-          ),
-        )
-        .orderBy(desc(schema.workbenchAlertLog.id))
-        .limit(50);
-      const cooled = new Set(
-        recent.filter((r) => r.createdAt >= since).map((r) => `${r.metric}:${r.level}`),
-      );
-      fresh = alerts.filter((a) => !cooled.has(`${a.key}:${a.level}`));
+    const claimIds: number[] = [];
+    if (kind === "alert") {
+      // Atomic claim-before-send (see the function doc): the
+      // INSERT only lands when no ok row inside the cooldown
+      // window (30-minute floor) and no error row inside the
+      // 30-minute backoff exists for this metric+direction, so
+      // a concurrent round that starts while this send is still
+      // in flight sees the claim row and skips instead of
+      // pushing a duplicate a minute later.
+      const nowMs = Date.now();
+      const okSince = new Date(
+        nowMs - Math.max(cfg.cooldownHours * 3600000, 30 * 60_000),
+      ).toISOString();
+      const errSince = new Date(nowMs - 30 * 60_000).toISOString();
+      const claimedAt = new Date(nowMs).toISOString();
+      fresh = [];
+      for (const a of alerts) {
+        const rows = await db.all<{ id: number }>(sql`
+          INSERT INTO workbench_alert_log
+            (created_at, channel, kind, metric, level, target_masked, status, detail)
+          SELECT ${claimedAt}, ${channel}, 'alert', ${a.key}, ${a.level},
+                 ${targetMasked}, 'ok', '发送中（已占位防重复）'
+          WHERE NOT EXISTS (
+            SELECT 1 FROM workbench_alert_log
+            WHERE channel = ${channel} AND kind = 'alert'
+              AND metric = ${a.key} AND level = ${a.level}
+              AND ((status = 'ok' AND created_at >= ${okSince})
+                OR (status = 'error' AND created_at >= ${errSince}))
+          )
+          RETURNING id
+        `);
+        const claimId = rows[0]?.id;
+        if (typeof claimId === "number") {
+          fresh.push(a);
+          claimIds.push(claimId);
+        }
+      }
       if (fresh.length === 0) {
         out.push({
           channel,
           label,
           status: "skipped",
-          detail: `同指标同方向在 ${cfg.cooldownHours} 小时冷却期内，未重复发送`,
+          detail: `同指标同方向在冷却/失败退避期内，未重复发送`,
         });
         continue;
       }
@@ -3235,8 +3296,15 @@ export async function dispatchWbAlerts(
         : kind === "test"
           ? `这是一条来自数据分析管控台交易工作台的${label}通道测试消息，收到即说明配置可用。发送时间：${nowBj}（北京时间）。`
           : `交易工作台市场温度阈值提醒（${nowBj} 北京时间）：\n${fresh.map((a) => `· ${a.message}`).join("\n")}\n请打开管控台交易工作台查看详情。本提醒为数据提示，不构成投资建议。`;
-    const result = await wbSendChannel(ctx, cfg, channel, subject, text);
-    const targetMasked = wbMaskTarget(channel, cfg, secret);
+    let result: WbSendResult;
+    try {
+      result = await wbSendChannel(ctx, cfg, channel, subject, text);
+    } catch (e) {
+      result = {
+        ok: false,
+        detail: `${label}发送异常：${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
     if (kind === "test") {
       await wbLogAlert(ctx, {
         channel,
@@ -3248,16 +3316,16 @@ export async function dispatchWbAlerts(
         detail: result.detail,
       });
     } else {
-      for (const a of fresh) {
-        await wbLogAlert(ctx, {
-          channel,
-          kind,
-          metric: a.key,
-          level: a.level,
-          targetMasked,
-          status: result.ok ? "ok" : "error",
-          detail: result.detail,
-        });
+      // Settle the claim rows written before the send; their
+      // created_at stays the claim time the cooldown reads.
+      for (const claimId of claimIds) {
+        await db
+          .update(schema.workbenchAlertLog)
+          .set({
+            status: result.ok ? "ok" : "error",
+            detail: result.detail.slice(0, 500),
+          })
+          .where(eq(schema.workbenchAlertLog.id, claimId));
       }
     }
     out.push({
@@ -3268,6 +3336,243 @@ export async function dispatchWbAlerts(
     });
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// 创业板/中证红利比值总览 (2026-12-29): 16 年日线历史 for the
+// StyleRatioCard detail page. 创业板指 399006 ÷ 中证红利 000922,
+// 2010-06 起 (创业板指发布日）与用户图片周期一致。主源东财
+// push2his 日K (klt=101, fqt=0 指数点位不复权）; 备用实测
+// (2026-12-29 本机出口）: 创业板指新浪 getKLineData sz399006
+// datalen=6000 全量 4027 条、极值与东财一致 (2010/12 高 1239.60、
+// 2015/06 高 4037.96、2026/06 高 4380.41); 中证红利新浪数据停在
+// 2019-01-30 不可用，备用走中证指数官网 index-perf (000922,
+// 4027 条，锚点日收盘与东财口径一致）。两条序列按日期对齐后
+// 缓存进 workbench_settings (style_ratio_history_v1)，每日收盘后
+// 后台更新；当前点由前端叠加 15 秒实时层，不写历史。
+// 高低点锚点 = 创业板指周期转折的盘中极值 (与用户图片逐个
+// 对上：1240/585/4038/1185/3576/1483/4380); 比值锚点 = 该极值日
+// 的收盘比值 (创业板收盘 ÷ 红利收盘：0.39/0.28/0.65/0.33/0.69/
+// 0.31/0.84)，红利点位 = 该日红利收盘。
+// ---------------------------------------------------------------------------
+
+type RatioBar = { date: string; close: number; high: number; low: number };
+
+const RATIO_ANCHOR_WINDOWS: { from: string; to: string; kind: "high" | "low" }[] = [
+  { from: "2010-06-01", to: "2011-03-31", kind: "high" },
+  { from: "2012-01-01", to: "2013-03-31", kind: "low" },
+  { from: "2015-01-01", to: "2015-12-31", kind: "high" },
+  { from: "2018-01-01", to: "2019-03-31", kind: "low" },
+  { from: "2021-01-01", to: "2021-12-31", kind: "high" },
+  { from: "2023-06-01", to: "2024-12-31", kind: "low" },
+  { from: "2026-01-01", to: "9999-12-31", kind: "high" },
+];
+
+async function fetchEmIndexKline(secid: string): Promise<RatioBar[]> {
+  const hosts = [
+    "push2his.eastmoney.com",
+    "82.push2his.eastmoney.com",
+    "48.push2his.eastmoney.com",
+    "61.push2his.eastmoney.com",
+    "91.push2his.eastmoney.com",
+    "7.push2his.eastmoney.com",
+  ];
+  const startAt = [...secid].reduce((a, c) => a + c.charCodeAt(0), 0) % hosts.length;
+  const rotated = [...hosts.slice(startAt), ...hosts.slice(0, startAt)].slice(0, 3);
+  const oneHost = async (host: string): Promise<RatioBar[]> => {
+    const url = `https://${host}/api/qt/stock/kline/get?secid=${secid}&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1&fields2=f51,f52,f53,f54,f55&klt=101&fqt=0&beg=20100601&end=20500101`;
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+        Referer: "https://quote.eastmoney.com/",
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error(`push2his ${secid} HTTP ${res.status}`);
+    const json = (await res.json()) as { data?: { klines?: string[] } };
+    const klines = json.data?.klines;
+    if (!klines || klines.length < 1000) throw new Error(`push2his ${secid} 数据不足`);
+    const bars: RatioBar[] = [];
+    for (const line of klines) {
+      const p = line.split(",");
+      const close = Number(p[2]);
+      const high = Number(p[3]);
+      const low = Number(p[4]);
+      if (p[0] && Number.isFinite(close) && close > 0) {
+        bars.push({ date: p[0], close, high: Number.isFinite(high) ? high : close, low: Number.isFinite(low) ? low : close });
+      }
+    }
+    bars.sort((a, b) => (a.date < b.date ? -1 : 1));
+    return bars;
+  };
+  return Promise.any(rotated.map(oneHost));
+}
+
+async function fetchSinaChinextKline(): Promise<RatioBar[]> {
+  const url =
+    "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=sz399006&scale=240&ma=no&datalen=6000";
+  const res = await fetch(url, {
+    headers: { "User-Agent": "Mozilla/5.0", Referer: "https://finance.sina.com.cn/" },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw new Error(`新浪创业板指日K HTTP ${res.status}`);
+  const rows = (await res.json()) as { day?: string; close?: string; high?: string; low?: string }[];
+  const bars: RatioBar[] = [];
+  for (const r of rows) {
+    const close = Number(r.close);
+    if (r.day && Number.isFinite(close) && close > 0) {
+      const high = Number(r.high);
+      const low = Number(r.low);
+      bars.push({ date: r.day, close, high: Number.isFinite(high) ? high : close, low: Number.isFinite(low) ? low : close });
+    }
+  }
+  if (bars.length < 1000) throw new Error("新浪创业板指日K数据不足");
+  bars.sort((a, b) => (a.date < b.date ? -1 : 1));
+  return bars;
+}
+
+async function fetchCsiDividendKline(): Promise<RatioBar[]> {
+  const end = new Date(Date.now() + 370 * 86_400_000).toISOString().slice(0, 10).replace(/-/g, "");
+  const url = `https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode=000922&startDate=20100601&endDate=${end}`;
+  const res = await fetch(url, {
+    headers: { "User-Agent": "Mozilla/5.0", Referer: "https://www.csindex.com.cn/" },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw new Error(`中证指数官网 HTTP ${res.status}`);
+  const json = (await res.json()) as {
+    data?: { tradeDate?: string; close?: number; high?: number; low?: number }[];
+  };
+  const bars: RatioBar[] = [];
+  for (const r of json.data ?? []) {
+    if (r.tradeDate && typeof r.close === "number" && r.close > 0) {
+      const d = r.tradeDate;
+      bars.push({
+        date: `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`,
+        close: r.close,
+        high: typeof r.high === "number" ? r.high : r.close,
+        low: typeof r.low === "number" ? r.low : r.close,
+      });
+    }
+  }
+  if (bars.length < 1000) throw new Error("中证指数官网数据不足");
+  bars.sort((a, b) => (a.date < b.date ? -1 : 1));
+  return bars;
+}
+
+type StyleRatioHistory = {
+  fetchedAt: string;
+  source: string;
+  points: { d: string; c: number; v: number }[];
+  anchors: { date: string; kind: "high" | "low"; extreme: number; chinextClose: number; dividendClose: number }[];
+};
+
+async function fetchStyleRatioHistory(): Promise<StyleRatioHistory> {
+  const [cx, dv] = await Promise.all([
+    fetchEmIndexKline("0.399006")
+      .then((bars) => ({ bars, source: "东方财富" }))
+      .catch(async () => ({ bars: await fetchSinaChinextKline(), source: "新浪财经" })),
+    fetchEmIndexKline("1.000922")
+      .then((bars) => ({ bars, source: "东方财富" }))
+      .catch(async () => ({ bars: await fetchCsiDividendKline(), source: "中证指数官网" })),
+  ]);
+  const dvByDate = new Map(dv.bars.map((b) => [b.date, b.close]));
+  const points: StyleRatioHistory["points"] = [];
+  for (const b of cx.bars) {
+    const v = dvByDate.get(b.date);
+    if (v != null && v > 0) {
+      points.push({ d: b.date, c: Math.round(b.close * 100) / 100, v: Math.round(v * 100) / 100 });
+    }
+  }
+  if (points.length < 1000) throw new Error("创业板/红利对齐后数据不足");
+  const anchors: StyleRatioHistory["anchors"] = [];
+  for (const w of RATIO_ANCHOR_WINDOWS) {
+    const seg = cx.bars.filter((b) => b.date >= w.from && b.date <= w.to && dvByDate.has(b.date));
+    if (seg.length === 0) continue;
+    const pick =
+      w.kind === "high"
+        ? seg.reduce((a, b) => (b.high > a.high ? b : a))
+        : seg.reduce((a, b) => (b.low < a.low ? b : a));
+    anchors.push({
+      date: pick.date,
+      kind: w.kind,
+      extreme: Math.round((w.kind === "high" ? pick.high : pick.low) * 100) / 100,
+      chinextClose: Math.round(pick.close * 100) / 100,
+      dividendClose: Math.round((dvByDate.get(pick.date) ?? 0) * 100) / 100,
+    });
+  }
+  const source =
+    cx.source === dv.source ? cx.source : `创业板指${cx.source} · 中证红利${dv.source}`;
+  return { fetchedAt: new Date().toISOString(), source, points, anchors };
+}
+
+let styleRatioRefreshInFlight: Promise<StyleRatioHistory> | null = null;
+
+async function loadStyleRatioHistory(
+  ctx: Ctx,
+): Promise<{ history: StyleRatioHistory | null; error: string }> {
+  const raw = await wbSetting(ctx, "style_ratio_history_v1");
+  let cached: StyleRatioHistory | null = null;
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as StyleRatioHistory;
+      if (Array.isArray(parsed.points) && parsed.points.length > 1000 && parsed.fetchedAt) {
+        cached = parsed;
+      }
+    } catch {
+      cached = null;
+    }
+  }
+  // 每日追加新交易日 (2026-12-30, owner: 数据要更新、包括图表；
+  // 跨日打开不能停在旧日期）. Stale is judged by Beijing date,
+  // not just age: (a) cache older than 12h; (b) a new Beijing day
+  // has started trading (≥09:30) since the cache was fetched, so
+  // yesterday's bar finalises and today's appends; (c) today's
+  // close should exist (≥15:05) but the tail bar predates today
+  // and the cache was fetched before today's close. Pre-open with
+  // yesterday's final bar cached is fresh — the live overlay
+  // carries the current point and the label says 盘前 · 昨收.
+  const bjNow = bjDateTimeText(new Date());
+  const bjToday = bjNow.slice(0, 10);
+  const bjMinutes = Number(bjNow.slice(11, 13)) * 60 + Number(bjNow.slice(14, 16));
+  const fetchedBj = cached ? bjDateTimeText(new Date(cached.fetchedAt)) : "";
+  const lastPointDate = cached?.points[cached.points.length - 1]?.d ?? "";
+  const stale =
+    !cached ||
+    Date.now() - Date.parse(cached.fetchedAt) > 12 * 3600_000 ||
+    (fetchedBj.slice(0, 10) < bjToday && bjMinutes >= 570) ||
+    (bjMinutes >= 905 && lastPointDate < bjToday && fetchedBj < `${bjToday} 15:05`);
+  if (cached && !stale) return { history: cached, error: "" };
+  if (!styleRatioRefreshInFlight) {
+    styleRatioRefreshInFlight = (async () => {
+      const fresh = await fetchStyleRatioHistory();
+      await wbSetSetting(ctx, "style_ratio_history_v1", JSON.stringify(fresh));
+      return fresh;
+    })().finally(() => {
+      styleRatioRefreshInFlight = null;
+    });
+  }
+  if (!cached) {
+    try {
+      return { history: await styleRatioRefreshInFlight, error: "" };
+    } catch (e) {
+      return { history: null, error: e instanceof Error ? e.message : "历史数据拉取失败" };
+    }
+  }
+  // Stale cache: wait briefly for the fresh history so a cross-day
+  // open lands on the new trading day in the same response (the
+  // client already painted its local seed, so this never blocks
+  // first frame); on timeout/failure serve the cache and let the
+  // refresh finish in the background for the next silent refetch.
+  try {
+    const fresh = await Promise.race([
+      styleRatioRefreshInFlight,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
+    ]);
+    return { history: fresh ?? cached, error: "" };
+  } catch {
+    return { history: cached, error: "" };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3350,6 +3655,12 @@ export const workbenchActions = {
         .from(schema.workbenchPool)
         .where(eq(schema.workbenchPool.symbol, args.symbol));
       await db.delete(schema.workbenchPool).where(eq(schema.workbenchPool.symbol, args.symbol));
+      // Drop its live quote too — an orphaned wb: row kept being
+      // served on every poll and would resurface as a stale
+      // price if the symbol were re-added (2026-12-30 self-test).
+      await db
+        .delete(schema.liveQuotes)
+        .where(eq(schema.liveQuotes.key, `wb:${args.symbol}`));
       ctx.invalidateQueries();
       return { ok: true, removed: before.length };
     },
@@ -3809,6 +4120,40 @@ export const workbenchActions = {
         channel: args.channel,
         label: WB_CHANNEL_LABELS[args.channel],
         detail: dispatch?.detail ?? "测试发送无结果",
+      };
+    },
+  }),
+
+  getStyleRatioOverview: defineAction({
+    description:
+      "读取创业板/中证红利比值总览的日线历史（2010-06 起创业板指 399006 与中证红利 000922 对齐收盘、周期高低点盘中极值锚点及锚点日红利收盘）：主源东方财富 push2his 日K，备用新浪财经（创业板指）与中证指数官网（中证红利）；服务端缓存按北京时间日期判过期（跨日开盘后/收盘后自动拉取追加新交易日，过期时等最多 8 秒拿新数据、超时先给缓存后台继续）；当前比值与图表当前点由页面叠加 15 秒实时层。历史拉取失败且无缓存时返回空 points 与 error，不编造。",
+    request: z.object({}),
+    response: z.object({
+      points: z.array(z.object({ d: z.string(), c: z.number(), v: z.number() })),
+      anchors: z.array(
+        z.object({
+          date: z.string(),
+          kind: z.enum(["high", "low"]),
+          extreme: z.number(),
+          chinextClose: z.number(),
+          dividendClose: z.number(),
+        }),
+      ),
+      source: z.string(),
+      fetchedAt: z.string(),
+      error: z.string(),
+    }),
+    async handler(ctx) {
+      const { history, error } = await loadStyleRatioHistory(ctx);
+      if (!history) {
+        return { points: [], anchors: [], source: "", fetchedAt: "", error };
+      }
+      return {
+        points: history.points,
+        anchors: history.anchors,
+        source: history.source,
+        fetchedAt: history.fetchedAt,
+        error: "",
       };
     },
   }),

@@ -41,7 +41,7 @@
 
 import { defineAction, z, type Ctx } from "@hatch/space-sdk";
 import { privileged } from "@space/privileged";
-import { and, desc, eq, inArray, lt } from "drizzle-orm";
+import { and, desc, eq, inArray, like, lt } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import { PRICE_SERIES, US_ZH_NAMES, bjDateTimeText, clearYahooAuth, dateInTz, yahooAuth } from "./actions";
@@ -127,8 +127,13 @@ const EM_HOSTS = [
   "61.push2.eastmoney.com",
   "91.push2.eastmoney.com",
   "7.push2.eastmoney.com",
-  "push2delay.eastmoney.com",
 ];
+// push2delay serves ~15-minute-delayed prints whose f124 stamp
+// still reads as "now", so a delayed print would masquerade as
+// real-time (2026-12-30 full self-test). It is a last resort
+// only: tried after every real-time host has failed, never in
+// the random rotation.
+const EM_DELAY_HOST = "push2delay.eastmoney.com";
 const EM_UT = "fa5fd1943c7b386f172d6893dbfba10b";
 const EM_HEADERS = {
   "User-Agent":
@@ -145,8 +150,13 @@ async function fetchEmUlist(secids: string[], timeoutMs = 10000, attempts = 3): 
   if (secids.length === 0) return out;
   let lastErr: Error | null = null;
   const start = Math.floor(Math.random() * EM_HOSTS.length);
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    const host = EM_HOSTS[(start + attempt) % EM_HOSTS.length] as string;
+  // Real-time hosts in rotation first; the delayed host only as
+  // the final attempt when every real-time host failed.
+  const hostOrder = [
+    ...Array.from({ length: attempts }, (_, i) => EM_HOSTS[(start + i) % EM_HOSTS.length] as string),
+    EM_DELAY_HOST,
+  ];
+  for (const host of hostOrder) {
     try {
       // Chunk to keep URLs sane (ulist accepts a few hundred secids).
       for (let i = 0; i < secids.length; i += 120) {
@@ -189,13 +199,24 @@ function emSecidForYahooSymbol(symbol: string): string | null {
   return null;
 }
 
-/** Fixed EM targets: core indices + bond yields EM carries intraday. */
+/** Fixed EM targets: core indices + bond yields EM carries intraday.
+ *  US indices are deliberately NOT here (2026-12-30 full
+ *  self-test): EM's 100.NDX is not the Nasdaq-100 (it printed
+ *  24,946.78 while Yahoo ^NDX printed 27,793 in the same
+ *  minute), and the generic EM-overrides-Yahoo merge made the
+ *  ticker flap between two different indices depending on
+ *  which leg answered that round. EM US-index prints are
+ *  delayed anyway; Yahoo's are real-time. HSI stays: EM's HK
+ *  print is real-time and matched Yahoo's close exactly. */
 const EM_FIXED: { key: string; secid: string; name: string }[] = [
-  { key: "spx", secid: "100.SPX", name: "标普 500" },
-  { key: "ndx", secid: "100.NDX", name: "纳斯达克 100" },
   { key: "hsi", secid: "100.HSI", name: "恒生指数" },
   { key: "csi300idx", secid: "1.000300", name: "沪深 300 指数" },
   { key: "chinextidx", secid: "0.399006", name: "创业板指" },
+  // 中证红利 (2026-12-29): denominator of the 市场温度
+  // 创业板/中证红利 style-rotation ratio card. ulist f2 is the
+  // index level itself (probe 2026-12-29 14:40 CST: 399006
+  // 2193.94 / 000922 5601.22 = 0.39).
+  { key: "csidividendidx", secid: "1.000922", name: "中证红利" },
   { key: "cn2y", secid: "171.CN2Y", name: "中国 2 年期国债收益率" },
   { key: "cn10y", secid: "171.CN10Y", name: "中国 10 年期国债收益率" },
   { key: "cn30y", secid: "171.CN30Y", name: "中国 30 年期国债收益率" },
@@ -283,9 +304,19 @@ async function fetchCnnLive(fast = false): Promise<LiveQuote | null> {
  *  Returns quotes keyed by Yahoo symbol (GC=F …). */
 const SINA_HF: Record<string, string> = { "GC=F": "hf_GC", "SI=F": "hf_SI", "CL=F": "hf_CL" };
 
-async function fetchSinaHf(timeoutMs = 6000): Promise<Map<string, Omit<LiveQuote, "key" | "name">>> {
+async function fetchSinaHf(
+  timeoutMs = 6000,
+): Promise<{ hf: Map<string, Omit<LiveQuote, "key" | "name">>; vix: LiveQuote | null }> {
   const out = new Map<string, Omit<LiveQuote, "key" | "name">>();
-  const codes = Object.values(SINA_HF).join(",");
+  // znb_VIX rides the same call (2026-12-30, owner: 美股开盘页面
+  // 没数据）: Yahoo's ^VIX print lags ~15min (probe 23:15 CST:
+  // Yahoo 15.50 @23:01 vs Sina znb_VIX 15.38 @23:15:46), so the
+  // VIX card looked frozen a quarter-hour behind VOO/QQQM.
+  // Sina's VIX print is real-time; it merges fresher-wins over
+  // Yahoo below. VXN has no Sina print (znb_VXN empty, EM carries
+  // no 100.VXN) and stays on Yahoo's delayed print, labelled by
+  // its own quote time.
+  const codes = [...Object.values(SINA_HF), "znb_VIX"].join(",");
   const res = await fetch(`https://hq.sinajs.cn/list=${codes}`, {
     headers: {
       "User-Agent":
@@ -328,8 +359,177 @@ async function fetchSinaHf(timeoutMs = 6000): Promise<Map<string, Omit<LiveQuote
       source: "新浪财经国际期货",
     });
   }
-  if (out.size === 0) throw new Error("新浪 hf 无有效报价");
-  return out;
+  // znb_VIX field layout (probe 2026-12-30 23:15 CST):
+  // [0]名称 [1]现价 [2]涨跌 [3]涨跌% [6]日期 [7]时间（北京）
+  // [10]最高 [11]最低. 昨收 = 现价 − 涨跌.
+  let vix: LiveQuote | null = null;
+  const vm = /hq_str_znb_VIX="([^"]*)"/.exec(text);
+  if (vm) {
+    const f = (vm[1] as string).split(",");
+    const price = Number(f[1]);
+    const change = Number(f[2]);
+    const changePct = Number(f[3]);
+    const date = f[6] ?? "";
+    const time = f[7] ?? "";
+    const dayHigh = Number(f[10]);
+    const dayLow = Number(f[11]);
+    if (
+      Number.isFinite(price) &&
+      price > 0 &&
+      /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+      /^\d{2}:\d{2}:\d{2}$/.test(time)
+    ) {
+      const quoteMs = Date.parse(`${date}T${time}+08:00`);
+      if (Number.isFinite(quoteMs)) {
+        const ageMs = Date.now() - quoteMs;
+        vix = {
+          key: "vix",
+          symbol: "^VIX",
+          name: "VIX 恐慌指数",
+          price,
+          changePct: Number.isFinite(changePct) ? changePct : null,
+          prevClose:
+            Number.isFinite(change) && price - change > 0
+              ? Math.round((price - change) * 100) / 100
+              : null,
+          dayHigh: Number.isFinite(dayHigh) && dayHigh > 0 ? dayHigh : null,
+          dayLow: Number.isFinite(dayLow) && dayLow > 0 ? dayLow : null,
+          quoteTime: new Date(quoteMs).toISOString(),
+          marketState: ageMs > -5 * 60_000 && ageMs < 10 * 60_000 ? "REGULAR" : "",
+          source: "新浪财经",
+        };
+      }
+    }
+  }
+  if (out.size === 0 && !vix) throw new Error("新浪 hf 无有效报价");
+  return { hf: out, vix };
+}
+
+// ---------------------------------------------------------------------------
+// 创业板/中证红利比值两腿整对口径 (2026-12-30, owner: 比值好像有
+// 问题、数据源口径一致吗）. Probe that morning: EM 创业板指 real-time
+// while the 中证红利 leg 502'd, and the Yahoo backup pair was still
+// on yesterday's close — merging per-leg (the old behaviour) could
+// divide a live print by a stale one. The two index legs are now
+// atomic: a pair is accepted only when BOTH legs come from the same
+// source, carry the same Beijing print date, and sit in the same
+// freshness class (both <20min old, or both older — e.g. both
+// yesterday's close). Preference: EM ulist pair → EM pair retry
+// (host rotation, then EM 1-minute-kline latest bar for both legs)
+// → Yahoo pair (delayed, labelled 备用源 on the card) → keep the
+// previously stored pair untouched. One leg is never written
+// without the other, so a stored pair can never drift mixed across
+// rounds. Sina cannot be the backup pair: hq sh000922 returns zeros
+// (probe 2026-12-30 09:34, sz399006 live but 中证红利 absent), and
+// Tencent qt.gtimg.cn returned nothing from this egress.
+// ---------------------------------------------------------------------------
+
+const RATIO_PAIR_KEYS = ["chinextidx", "csidividendidx"] as const;
+const RATIO_PAIR_TARGETS = [
+  { key: "chinextidx", secid: "0.399006", name: "创业板指" },
+  { key: "csidividendidx", secid: "1.000922", name: "中证红利" },
+] as const;
+
+function ratioPairConsistent(a: LiveQuote | undefined, b: LiveQuote | undefined): boolean {
+  if (!a || !b || a.price <= 0 || b.price <= 0) return false;
+  const ta = Date.parse(a.quoteTime);
+  const tb = Date.parse(b.quoteTime);
+  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return false;
+  // Same Beijing print date: a live print never divides by 昨收.
+  if (dateInTz(ta / 1000, "Asia/Shanghai") !== dateInTz(tb / 1000, "Asia/Shanghai")) return false;
+  // Same freshness class: one leg intraday-fresh and the other
+  // frozen is exactly the mixed-caliber case, even on one date.
+  const now = Date.now();
+  const fresh = (t: number) => now - t < 20 * 60_000 && now - t > -5 * 60_000;
+  return fresh(ta) === fresh(tb);
+}
+
+function emRowQuote(
+  secid: string,
+  target: { key: string; name: string },
+  row: EmRow | undefined,
+): LiveQuote | null {
+  if (!row) return null;
+  const price = emNum(row.f2);
+  if (price == null || price <= 0) return null;
+  const ts = emNum(row.f124);
+  return {
+    key: target.key,
+    symbol: secid,
+    name: target.name,
+    price,
+    changePct: emNum(row.f3),
+    prevClose: emNum(row.f18),
+    dayHigh: (() => { const v = emNum(row.f15); return v != null && v > 0 ? v : null; })(),
+    dayLow: (() => { const v = emNum(row.f16); return v != null && v > 0 ? v : null; })(),
+    quoteTime: ts ? new Date(ts * 1000).toISOString() : new Date().toISOString(),
+    marketState: "",
+    source: "东方财富 push2",
+  };
+}
+
+/** EM 1-minute kline latest bar for both ratio legs (same source,
+ *  bar-minute timestamps). Probe 2026-12-30 09:35: push2 hosts
+ *  answer klt=1 for 1.000922 (09:36 bar close 5607.73, matching
+ *  ulist); push2his hosts reset from this egress. Pre-open the
+ *  latest bars are the previous session's last minutes — still a
+ *  same-date pair, labelled by its own print time. */
+async function fetchEmMinutePair(): Promise<[LiveQuote, LiveQuote] | null> {
+  const hosts = ["82.push2.eastmoney.com", "61.push2.eastmoney.com", "91.push2.eastmoney.com", "7.push2.eastmoney.com"];
+  const oneLeg = async (host: string, t: (typeof RATIO_PAIR_TARGETS)[number]): Promise<LiveQuote | null> => {
+    const url = `https://${host}/api/qt/stock/kline/get?secid=${t.secid}&ut=${EM_UT}&fields1=f1&fields2=f51,f52,f53,f54,f55&klt=1&fqt=0&beg=0&end=20500101`;
+    const res = await fetch(url, { headers: EM_HEADERS, signal: AbortSignal.timeout(4000) });
+    if (!res.ok) throw new Error(`东财1分钟K HTTP ${res.status}`);
+    const j = (await res.json()) as { data?: { klines?: string[] } };
+    const last = j.data?.klines?.[j.data.klines.length - 1];
+    if (!last) return null;
+    const p = last.split(",");
+    const close = Number(p[2]);
+    const stamp = p[0] ?? "";
+    if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(stamp) || !Number.isFinite(close) || close <= 0) return null;
+    return {
+      key: t.key,
+      symbol: t.secid,
+      name: t.name,
+      price: close,
+      changePct: null,
+      prevClose: null,
+      dayHigh: null,
+      dayLow: null,
+      quoteTime: new Date(`${stamp.replace(" ", "T")}:00+08:00`).toISOString(),
+      marketState: "",
+      source: "东方财富1分钟K",
+    };
+  };
+  for (const host of hosts) {
+    try {
+      const [a, b] = await Promise.all(RATIO_PAIR_TARGETS.map((t) => oneLeg(host, t)));
+      if (a && b && ratioPairConsistent(a, b)) return [a, b];
+    } catch {
+      // Next host.
+    }
+  }
+  return null;
+}
+
+/** Dedicated EM pair retry when the main ulist batch answered but
+ *  the ratio pair came back incomplete/inconsistent (one row
+ *  missing or frozen): re-ask for just the two secids across hosts,
+ *  then fall to the 1-minute-kline pair. Never runs while the EM
+ *  leg is in backoff — the Yahoo pair covers that window. */
+async function fetchEmRatioPairRetry(fast: boolean): Promise<[LiveQuote, LiveQuote] | null> {
+  try {
+    const rows = await fetchEmUlist(
+      RATIO_PAIR_TARGETS.map((t) => t.secid),
+      3500,
+      fast ? 2 : 4,
+    );
+    const [a, b] = RATIO_PAIR_TARGETS.map((t) => emRowQuote(t.secid, t, rows.get(t.secid)));
+    if (a && b && ratioPairConsistent(a, b)) return [a, b];
+  } catch {
+    // Fall through to the minute-kline pair.
+  }
+  return fetchEmMinutePair();
 }
 
 // ---------------------------------------------------------------------------
@@ -345,6 +545,7 @@ const legState: Record<"em" | "yahoo" | "cnn" | "sina", LegState> = {
 };
 let inFlight: Promise<LiveRefreshResult> | null = null;
 let lastFetchAt = 0;
+let lastCsiDivFillAt = 0;
 let lastCnnAt = 0;
 let lastCloudAt = 0;
 let lastNote = "";
@@ -466,6 +667,24 @@ async function doRefreshLive(ctx: Ctx, force: boolean, withCloud = true, fast = 
   const yahooTargets = new Map<string, { key: string; name: string }>();
   for (const cfg of PRICE_SERIES) yahooTargets.set(cfg.symbol, { key: cfg.key, name: cfg.name });
   yahooTargets.set("^TNX", { key: "us10y", name: "美国 10 年期国债收益率" });
+  // 伯克希尔B (2026-12-30, owner: 美股开盘页面没数据）: the index-
+  // temperature card was daily-close only, so BRK.B never moved
+  // intraday. Yahoo's BRK-B print is real-time (probe 23:16 CST,
+  // print seconds old); the card overlays it silently (PE =
+  // 盘中价 ÷ TTM EPS) while the daily snapshot stays the base.
+  yahooTargets.set("BRK-B", { key: "brkb", name: "伯克希尔B" });
+  // 创业板/中证红利比值两腿的 Yahoo 备用 (2026-12-30): EM push2
+  // is the real-time leg and overrides these on merge, but when
+  // the EM leg is in backoff (observed ECONNRESET pre-open) the
+  // ratio would otherwise freeze at yesterday's print into the
+  // session. Yahoo carries both indices (399006.SZ / 000922.SS,
+  // probe 2026-12-30: 2199.484 / 5597.653, identical to EM's
+  // close); its CN prints lag ~15min. Since the 2026-12-30
+  // pair-atomic merge these two only ever serve as a whole pair
+  // behind EM (never one leg beside a live EM print), and the
+  // card/overview label the backup source + both leg times.
+  yahooTargets.set("399006.SZ", { key: "chinextidx", name: "创业板指" });
+  yahooTargets.set("000922.SS", { key: "csidividendidx", name: "中证红利" });
   for (const p of pool) {
     // Domestic futures (EMF:<secid>) have no Yahoo symbol; EM leg only.
     if (p.symbol.startsWith("EMF:")) continue;
@@ -582,26 +801,10 @@ async function doRefreshLive(ctx: Ctx, force: boolean, withCloud = true, fast = 
       const rows = await fetchEmUlist([...emTargets.keys()], fast ? 4000 : 6000, fast ? 1 : 2);
       legSuccess("em");
       for (const [secid, target] of emTargets) {
-        const row = rows.get(secid);
-        if (!row) continue;
-        const price = emNum(row.f2);
-        if (price == null || price <= 0) continue;
-        const ts = emNum(row.f124);
         // EM prints are the real-time leg: they override Yahoo for
         // the same key (CN/HK Yahoo prints lag ~15min).
-        local.set(target.key, {
-          key: target.key,
-          symbol: secid,
-          name: target.name,
-          price,
-          changePct: emNum(row.f3),
-          prevClose: emNum(row.f18),
-          dayHigh: (() => { const v = emNum(row.f15); return v != null && v > 0 ? v : null; })(),
-          dayLow: (() => { const v = emNum(row.f16); return v != null && v > 0 ? v : null; })(),
-          quoteTime: ts ? new Date(ts * 1000).toISOString() : new Date().toISOString(),
-          marketState: "",
-          source: "东方财富 push2",
-        });
+        const q = emRowQuote(secid, target, rows.get(secid));
+        if (q) local.set(target.key, q);
       }
     } catch (e) {
       errors.push(`东财 push2: ${legFail("em", e)}（保留上次值）`);
@@ -639,7 +842,7 @@ async function doRefreshLive(ctx: Ctx, force: boolean, withCloud = true, fast = 
       return local;
     }
     try {
-      const rows = await fetchSinaHf(fast ? 4000 : 6000);
+      const { hf: rows, vix } = await fetchSinaHf(fast ? 4000 : 6000);
       legSuccess("sina");
       for (const cfg of PRICE_SERIES) {
         const q = rows.get(cfg.symbol);
@@ -649,6 +852,9 @@ async function doRefreshLive(ctx: Ctx, force: boolean, withCloud = true, fast = 
         const q = rows.get(p.symbol);
         if (q) local.set(`wb:${p.symbol}`, { ...q, key: `wb:${p.symbol}`, name: p.name });
       }
+      // Real-time VIX; the merge below only lets it replace
+      // Yahoo's print when it is at least as fresh.
+      if (vix) local.set("vix", vix);
     } catch (e) {
       errors.push(`新浪 hf 国际期货: ${legFail("sina", e)}（保留 Yahoo 值）`);
     }
@@ -668,11 +874,110 @@ async function doRefreshLive(ctx: Ctx, force: boolean, withCloud = true, fast = 
   ]);
   for (const [k, v] of yahooQuotes) quotes.set(k, v);
   for (const [k, v] of emQuotes) quotes.set(k, v);
+
+  // 比值两腿整对合并 (2026-12-30): the generic per-key merge above
+  // could pair a live EM 创业板指 with a stale Yahoo 中证红利 (or
+  // vice versa across rounds via the stored row). Re-decide the
+  // pair atomically: EM pair → EM pair retry (only when the main
+  // EM batch answered, i.e. not in backoff) → Yahoo pair → keep
+  // the stored pair. A candidate never overwrites a consistent
+  // stored pair with older prints (EM dying mid-session must not
+  // regress the ratio to Yahoo's 昨收 pair); a legacy mixed stored
+  // pair is always replaced by any consistent candidate.
+  {
+    const pairOf = (m: Map<string, LiveQuote>): [LiveQuote, LiveQuote] | null => {
+      const a = m.get(RATIO_PAIR_KEYS[0]);
+      const b = m.get(RATIO_PAIR_KEYS[1]);
+      return a && b && ratioPairConsistent(a, b) ? [a, b] : null;
+    };
+    let pair = pairOf(emQuotes);
+    if (!pair && emQuotes.size > 0) {
+      pair = await fetchEmRatioPairRetry(fast);
+      if (pair) errors.push(`比值两腿东财整对重试成功（${pair[0].source}，两腿同源同时刻）`);
+    }
+    if (!pair) {
+      pair = pairOf(yahooQuotes);
+      if (pair) errors.push("比值两腿整对切备用源 Yahoo Finance（两腿同源，卡面标备用/延迟）");
+    }
+    const storedRows = await db
+      .select()
+      .from(schema.liveQuotes)
+      .where(inArray(schema.liveQuotes.key, [...RATIO_PAIR_KEYS]));
+    const storedA = storedRows.find((r) => r.key === RATIO_PAIR_KEYS[0]);
+    const storedB = storedRows.find((r) => r.key === RATIO_PAIR_KEYS[1]);
+    const storedConsistent =
+      storedA != null &&
+      storedB != null &&
+      storedA.source.split(" ")[0] === storedB.source.split(" ")[0] &&
+      dateInTz(Date.parse(storedA.quoteTime) / 1000, "Asia/Shanghai") ===
+        dateInTz(Date.parse(storedB.quoteTime) / 1000, "Asia/Shanghai");
+    const olderMs = (a: { quoteTime: string }, b: { quoteTime: string }) =>
+      Math.min(Date.parse(a.quoteTime), Date.parse(b.quoteTime));
+    if (
+      pair &&
+      storedConsistent &&
+      storedA &&
+      storedB &&
+      olderMs(pair[0], pair[1]) < olderMs(storedA, storedB)
+    ) {
+      pair = null;
+      errors.push("比值备用对旧于已存同源对，保留已存对（不混算、不回退）");
+    }
+    if (pair) {
+      quotes.set(pair[0].key, pair[0]);
+      quotes.set(pair[1].key, pair[1]);
+    } else {
+      // Keep the stored pair exactly as-is: writing neither leg is
+      // what guarantees the ratio never mixes a live print with a
+      // stale one.
+      quotes.delete(RATIO_PAIR_KEYS[0]);
+      quotes.delete(RATIO_PAIR_KEYS[1]);
+      if (!storedConsistent) {
+        errors.push("比值两腿同源刷新失败且无一致存量对，卡面显示口径不一致等待刷新（不混算）");
+      }
+    }
+  }
   if (cnnQuote) quotes.set(cnnQuote.key, cnnQuote);
   for (const [k, v] of sinaQuotes) {
     const existing = quotes.get(k);
     if (!existing || Date.parse(v.quoteTime) >= Date.parse(existing.quoteTime)) {
       quotes.set(k, v);
+    }
+  }
+
+  // Monotonic guard (2026-12-30 full self-test): never overwrite
+  // a stored quote with an older print. When one leg dies
+  // mid-session the surviving leg's lagged print (Yahoo CN/HK
+  // ~15min) used to regress keys the dead leg had just printed
+  // fresh, so numbers jumped backwards between polls. The
+  // ratio pair is exempt — its atomic merge above already
+  // decided the pair as a whole.
+  if (quotes.size > 0) {
+    const existing = await db
+      .select({ key: schema.liveQuotes.key, quoteTime: schema.liveQuotes.quoteTime })
+      .from(schema.liveQuotes)
+      .where(inArray(schema.liveQuotes.key, [...quotes.keys()]));
+    for (const row of existing) {
+      if ((RATIO_PAIR_KEYS as readonly string[]).includes(row.key)) continue;
+      const next = quotes.get(row.key);
+      if (next && Date.parse(next.quoteTime) < Date.parse(row.quoteTime) - 60_000) {
+        quotes.delete(row.key);
+      }
+    }
+  }
+  // Orphan pool rows: symbols removed from the pool left their
+  // wb: quote behind forever (518880/VOOB rows from 2026-12-23
+  // were still served on every poll a week later, and would
+  // resurface as a stale price if the symbol were re-added).
+  {
+    const poolKeys = new Set(pool.map((p) => `wb:${p.symbol}`));
+    const wbRows = await db
+      .select({ key: schema.liveQuotes.key })
+      .from(schema.liveQuotes)
+      .where(like(schema.liveQuotes.key, "wb:%"));
+    const orphans = wbRows.map((r) => r.key).filter((k) => !poolKeys.has(k));
+    if (orphans.length > 0) {
+      await db.delete(schema.liveQuotes).where(inArray(schema.liveQuotes.key, orphans));
     }
   }
 
@@ -779,10 +1084,14 @@ async function doRefreshLive(ctx: Ctx, force: boolean, withCloud = true, fast = 
   } catch {
     // Log write must never fail the refresh itself.
   }
-  // Fast round is driven by the clicking client, which invalidates
-  // once at core end; broadcasting here would refetch every query
-  // mid-refresh and compete with the core stages.
-  if (!fast) ctx.invalidateQueries();
+  // No invalidateQueries broadcast (2026-12-30, owner: 自动更新
+  // 要静默、不要刷新网页）: this used to fire on every live round
+  // — including the background fetch a page's own 15s getLive poll
+  // triggers and the 2-minute cron — refetching every open query
+  // and repainting the whole page. The open page already polls
+  // getLive every 15s and stabilizeLive keeps unchanged quotes'
+  // identity, so only genuinely changed digits re-render; every
+  // other module has its own cadence. Silent incremental only.
   return { fetched: quotes.size, skipped: false, note: lastNote, errors, cloudUpdated, alertsSent };
 }
 
@@ -1121,6 +1430,24 @@ export const liveActions = {
           }
         }
       }
+      // 创业板/中证红利比值卡 (2026-12-29): 中证红利 is a new
+      // EM_FIXED key, so a DB seeded before it existed has no row
+      // and off-hours降频 would leave the card blank for up to
+      // ~25min after deploy. One forced background fill (checked
+      // at most every 5min) closes that gap; the next 15s poll
+      // picks the row up.
+      if (Date.now() - lastCsiDivFillAt > 5 * 60_000) {
+        lastCsiDivFillAt = Date.now();
+        const db3 = ctx.db<typeof schema>();
+        const row = await db3
+          .select({ key: schema.liveQuotes.key })
+          .from(schema.liveQuotes)
+          .where(eq(schema.liveQuotes.key, "csidividendidx"))
+          .limit(1);
+        if (row.length === 0) {
+          void refreshLiveCoalesced(ctx, true, false).catch(() => {});
+        }
+      }
       return readLive(ctx);
     },
   }),
@@ -1210,7 +1537,12 @@ export const liveActions = {
       let note = "";
       if (!exact && bySymbol.size < 9) {
         try {
-          const rows = await emSuggest(query, 1800);
+          // Local hits already render instantly in the client;
+          // the remote leg only supplements, so when local results
+          // exist it gets a short leash (2026-12-31 deep test:
+          // 东财 suggest hung to the full 1.8s cap on 红利/BRK,
+          // delaying the merge for no added candidates).
+          const rows = await emSuggest(query, local.length >= 1 ? 800 : 1800);
           for (const row of rows) {
             if (!EM_OK_CLASSIFY.has(row.Classify ?? "")) continue;
             const sym = emRowToSymbol(row);

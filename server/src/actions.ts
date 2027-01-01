@@ -9,8 +9,19 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { privileged } from "@space/privileged";
 import { cloudActions } from "./cloud-actions";
-import { stageWorkbench, workbenchActions } from "./workbench";
+import { stageWorkbench, wbThresholds, workbenchActions } from "./workbench";
 import { liveActions } from "./live";
+import {
+  BACKUP_SOURCES,
+  cboeVolKeys,
+  fetchCboeVolClose,
+  fetchCurrencyApiUsdCny,
+  fetchFrankfurterUsdCny,
+  probeBackupSource,
+  readBackupStatus,
+  recordBackupStatus,
+} from "./backup-sources";
+import { SOURCE_CATALOG } from "./source-catalog";
 import { WATCHLIST } from "./watchlist";
 import { and, asc, count, desc, eq, gte, inArray, lt, max, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
@@ -7194,9 +7205,76 @@ async function stagePrices(ctx: Ctx, rebuild: boolean, mode: StageMode = "full")
   // Fib anchors are independent of the series pool — run alongside
   // instead of after it (serial legs were the core-layer bottleneck).
   const fibPromise = refreshFibAnchors(ctx, mode);
-  await mapPool(PRICE_SERIES, 32, async (cfg) => {
+  // 备用源兜底 (2026-12-26, public-apis 评估后接入，见
+  // backup-sources.ts)：主源 Yahoo 本次失败时，美元/人民币切
+  // Frankfurter（ECB 参考汇率）→ Currency-api，VIX/VXN/VIX9D/
+  // VIX3M 切 CBOE 官方收盘 CSV。只补比已存最新日期更新的新
+  // 日期点，绝不覆盖主源历史；主源恢复后尾部重叠窗口覆写回
+  // 主源口径。实际使用源写进本块摘要与后台数据源状态。
+  const backupNotes: string[] = [];
+  const tryBackup = async (
+    cfg: (typeof PRICE_SERIES)[number],
+    prev: TailInfo | undefined,
+    primaryError: string,
+  ): Promise<boolean> => {
+    const prevMax = prev?.maxDate ?? "";
+    const storeNewOnly = async (
+      sourceId: string,
+      sourceLabel: string,
+      pts: { date: string; value: number; volume: number | null }[],
+    ): Promise<boolean> => {
+      const fresh = pts.filter((p) => p.date > prevMax);
+      if (fresh.length === 0) {
+        await recordBackupStatus(
+          ctx,
+          sourceId,
+          true,
+          `${sourceLabel} 拉取成功，但最新日期 ${pts[pts.length - 1]?.date ?? "无"} 不新于已存 ${prevMax || "无"}，未写入（不覆盖主源历史）`,
+          cfg.key,
+        );
+        return false;
+      }
+      counts.push(await storeSeriesCounted(ctx, cfg.key, fresh, prev, { preserveDropped: true }));
+      fetched++;
+      backupNotes.push(
+        `${cfg.name} 主源失败（${primaryError}），已切备用源 ${sourceLabel} 补 ${fresh.length} 点（至 ${fresh[fresh.length - 1]?.date}，口径见管理后台）`,
+      );
+      await recordBackupStatus(
+        ctx,
+        sourceId,
+        true,
+        `兜底成功：为 ${cfg.name} 补 ${fresh.length} 点至 ${fresh[fresh.length - 1]?.date}（主源错误：${primaryError}）`,
+        cfg.key,
+      );
+      return true;
+    };
+    if (cfg.key === "usdcny") {
+      const from = prevMax ? shiftDateStr(prevMax, -3) : shiftDateStr(new Date().toISOString().slice(0, 10), -30);
       try {
-        const prev = coverage.get(cfg.key);
+        return await storeNewOnly("frankfurter", "Frankfurter（ECB 参考汇率）", await fetchFrankfurterUsdCny(from));
+      } catch (e) {
+        await recordBackupStatus(ctx, "frankfurter", false, `兜底失败：${e instanceof Error ? e.message : String(e)}`, cfg.key);
+      }
+      try {
+        return await storeNewOnly("currency-api", "Currency-api", await fetchCurrencyApiUsdCny());
+      } catch (e) {
+        await recordBackupStatus(ctx, "currency-api", false, `兜底失败：${e instanceof Error ? e.message : String(e)}`, cfg.key);
+        return false;
+      }
+    }
+    if (cboeVolKeys().includes(cfg.key)) {
+      try {
+        return await storeNewOnly("cboe-vol-csv", "CBOE 官方收盘 CSV", await fetchCboeVolClose(cfg.key));
+      } catch (e) {
+        await recordBackupStatus(ctx, "cboe-vol-csv", false, `兜底失败（${cfg.name}）：${e instanceof Error ? e.message : String(e)}`, cfg.key);
+        return false;
+      }
+    }
+    return false;
+  };
+  await mapPool(PRICE_SERIES, 32, async (cfg) => {
+      const prev = coverage.get(cfg.key);
+      try {
         const tail = tailFrom(prev, rebuild, 9);
         if (!tail) seededNow = true;
         const pts = await fetchYahoo(cfg, tail, hkSnap, tail || mode === "fast" ? 4000 : 12000);
@@ -7205,7 +7283,9 @@ async function stagePrices(ctx: Ctx, rebuild: boolean, mode: StageMode = "full")
         counts.push(await storeSeriesCounted(ctx, cfg.key, pts, prev, { preserveDropped: true }));
         fetched++;
       } catch (e) {
-        errors.push(`${cfg.name}: ${e instanceof Error ? e.message : String(e)}`);
+        const primaryError = e instanceof Error ? e.message : String(e);
+        const covered = await tryBackup(cfg, prev, primaryError);
+        if (!covered) errors.push(`${cfg.name}: ${primaryError}`);
       }
   });
   // Second-source fill for Yahoo's ETF holes + explicit missing-day
@@ -7219,7 +7299,7 @@ async function stagePrices(ctx: Ctx, rebuild: boolean, mode: StageMode = "full")
   errors.push(...gap.warnings);
   errors.push(...fib.errors);
   const base = countsSummary("行情序列", sumCounts(counts), fetched, seededNow);
-  const notes: string[] = [base];
+  const notes: string[] = [base, ...backupNotes];
   if (fib.note) notes.push(fib.note);
   if (gap.filled > 0) notes.push(`${gap.sources.join("/") || "备用源"} 补齐 Yahoo 缺日 ${gap.filled} 点`);
   const allHkPartialNames = [...new Set([...hkPartialNames, ...gap.hkPartialNames])];
@@ -10108,6 +10188,362 @@ export const Actions = {
         // One terminal stage of this run; releases the lock when the
         // run's last stage lands (done >= total).
         finishRefreshStage(runId);
+      }
+    },
+  }),
+
+  getAdminStatus: defineAction({
+    description:
+      "读取数据源总览与管理状态（仅所有者）：全部数据项按类别的主源/备用源/更新频率/单点风险与实时健康状态、实际正在用的源、覆盖条数与各序列起止、18 个刷新阶段最近状态/最近成功/最近失败原因、备用数据源（public-apis 评估接入）主备关系与最近成功/失败、FRED/BEA 密钥是否已配置（只回标记与更新时间、绝不回显值）、阈值提醒现状、刷新日志与提醒发送日志（目标打码）。",
+    request: z.object({}),
+    response: z.object({
+      generatedAt: z.string(),
+      coverage: z.array(
+        z.object({ key: z.string(), name: z.string(), from: z.string(), to: z.string(), points: z.number() }),
+      ),
+      totals: z.object({
+        seriesCount: z.number(),
+        totalPoints: z.number(),
+        latestDataDate: z.string(),
+        cloudUs: z.number(),
+        cloudNdx: z.number(),
+        cloudDow: z.number(),
+        cloudRut: z.number(),
+        cloudCn: z.number(),
+        workbenchPool: z.number(),
+        calendarEvents: z.number(),
+        chronicleDatasets: z.number(),
+        dividendTempDate: z.string(),
+        dividendTempValue: z.number().nullable(),
+        liveQuotes: z.number(),
+        liveLatestQuoteTime: z.string(),
+      }),
+      stages: z.array(
+        z.object({
+          stage: z.string(),
+          label: z.string(),
+          status: z.string(), // ok | partial | error | never
+          finishedAt: z.string(),
+          detail: z.string(),
+          lastOkAt: z.string(),
+          lastFailAt: z.string(),
+          lastFailDetail: z.string(),
+        }),
+      ),
+      sources: z.array(
+        z.object({
+          id: z.string(),
+          category: z.string(),
+          name: z.string(),
+          covers: z.string(),
+          primary: z.string(),
+          backup: z.string(),
+          backupLevel: z.enum(["full", "partial", "none"]),
+          frequency: z.string(),
+          stage: z.string(),
+          stageLabel: z.string(),
+          status: z.string(), // ok | partial | error | never | manual
+          finishedAt: z.string(),
+          lastOkAt: z.string(),
+          detail: z.string(),
+          activeSource: z.string(),
+          risk: z.string(),
+        }),
+      ),
+      backupSources: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          category: z.string(),
+          role: z.string(),
+          covers: z.string(),
+          primary: z.string(),
+          auth: z.string(),
+          rateLimit: z.string(),
+          caliber: z.string(),
+          tested: z.string(),
+          integrated: z.boolean(),
+          lastOkAt: z.string(),
+          lastFailAt: z.string(),
+          lastDetail: z.string(),
+          lastUsedFor: z.string(),
+        }),
+      ),
+      secrets: z.array(
+        z.object({ id: z.string(), label: z.string(), configured: z.boolean(), updatedAt: z.string() }),
+      ),
+      thresholds: z.object({
+        dividendLow: z.number(),
+        dividendHigh: z.number(),
+        vixLow: z.number(),
+        vixHigh: z.number(),
+        vxnLow: z.number(),
+        vxnHigh: z.number(),
+        cnnLow: z.number(),
+        cnnHigh: z.number(),
+      }),
+      refreshLogs: z.array(
+        z.object({ id: z.number(), stage: z.string(), label: z.string(), status: z.string(), detail: z.string(), finishedAt: z.string() }),
+      ),
+      alertLogs: z.array(
+        z.object({
+          id: z.number(),
+          createdAt: z.string(),
+          channel: z.string(),
+          label: z.string(),
+          kind: z.string(),
+          metric: z.string(),
+          level: z.string(),
+          targetMasked: z.string(),
+          status: z.string(),
+          detail: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      if (!ctx.viewer?.isOwner) throw new Error("管理后台仅所有者可查看。");
+      const db = ctx.db<typeof schema>();
+      const [covMap, logs, secretRows, thresholds, backupStatus, cloudRows, poolRows, calRows, chronRows, divRows, liveRows, alertRows, calSourceRows, fwdRows, cpSource] =
+        await Promise.all([
+          seriesCoverage(ctx),
+          db.select().from(schema.refreshLog).orderBy(desc(schema.refreshLog.id)).limit(200),
+          db
+            .select({ name: schema.serverSecrets.name, updatedAt: schema.serverSecrets.updatedAt })
+            .from(schema.serverSecrets)
+            .where(inArray(schema.serverSecrets.name, ["fred_api_key", "bea_api_key"])),
+          wbThresholds(ctx),
+          readBackupStatus(ctx),
+          db
+            .select({ market: schema.cloudStocks.market, n: sql<number>`count(*)` })
+            .from(schema.cloudStocks)
+            .groupBy(schema.cloudStocks.market),
+          db.select({ n: count() }).from(schema.workbenchPool),
+          db.select({ n: count() }).from(schema.calendarEvents),
+          db.select({ key: schema.chronicleData.key }).from(schema.chronicleData),
+          db.select().from(schema.dividendTempHistory).orderBy(desc(schema.dividendTempHistory.date)).limit(1),
+          db.select({ quoteTime: schema.liveQuotes.quoteTime, source: schema.liveQuotes.source }).from(schema.liveQuotes),
+          db.select().from(schema.workbenchAlertLog).orderBy(desc(schema.workbenchAlertLog.id)).limit(40),
+          db
+            .select({ source: schema.calendarEvents.source, n: sql<number>`count(*)` })
+            .from(schema.calendarEvents)
+            .groupBy(schema.calendarEvents.source),
+          db
+            .select({ n: count(), latest: max(schema.forwardPe.date) })
+            .from(schema.forwardPe),
+          readCpSource(ctx),
+        ]);
+      const nameByKey = new Map(PRICE_SERIES.map((s) => [s.key, s.name]));
+      const coverage = [...covMap.entries()]
+        .map(([key, v]) => ({
+          key,
+          name: nameByKey.get(key) ?? key,
+          from: v.minDate ?? "",
+          to: v.maxDate ?? "",
+          points: v.count,
+        }))
+        .sort((a, b) => (a.key < b.key ? -1 : 1));
+      const stageOrder = [
+        "workbench", "prices", "yields", "money", "extras", "margin", "feargreed", "pcr", "pe",
+        "wallst", "calendar", "cloud-us", "cloud-ndx", "cloud-dow", "cloud-rut", "cloud-cn",
+        "chronicle", "ai-hardware",
+      ];
+      // Per-stage latest/ok/fail queried directly: the 2-minute live
+      // layer writes a log row every round and prune keeps only 200
+      // rows total, so a stage's last success can fall out of the
+      // newest-200 window within hours.
+      const stageRows = await Promise.all(
+        [...stageOrder, "live"].map(async (stage) => {
+          const [latest, lastOk, lastFail] = await Promise.all([
+            db.select().from(schema.refreshLog).where(eq(schema.refreshLog.stage, stage)).orderBy(desc(schema.refreshLog.id)).limit(1),
+            db.select().from(schema.refreshLog).where(and(eq(schema.refreshLog.stage, stage), eq(schema.refreshLog.status, "ok"))).orderBy(desc(schema.refreshLog.id)).limit(1),
+            db.select().from(schema.refreshLog).where(and(eq(schema.refreshLog.stage, stage), sql`${schema.refreshLog.status} != 'ok'`)).orderBy(desc(schema.refreshLog.id)).limit(1),
+          ]);
+          return { stage, latest: latest[0], lastOk: lastOk[0], lastFail: lastFail[0] };
+        }),
+      );
+      const stageHealth = stageRows.map(({ stage, latest, lastOk, lastFail }) => {
+        return {
+          stage,
+          label: stage === "live" ? "实时报价层" : (STAGE_LABELS[stage] ?? stage),
+          status: latest?.status ?? "never",
+          finishedAt: latest ? latest.finishedAt.toISOString() : "",
+          detail: latest?.detail ?? "尚无刷新记录",
+          lastOkAt: lastOk ? lastOk.finishedAt.toISOString() : "",
+          lastFailAt: lastFail ? lastFail.finishedAt.toISOString() : "",
+          lastFailDetail: lastFail?.detail ?? "",
+        };
+      });
+      const stages = stageHealth.filter((s) => s.stage !== "live");
+      // 数据源总览：目录（主备关系）× 实时健康（所属刷新块最近
+      // 日志）× 实际使用源（有实证的用实证：实时报价来源分布、
+      // 红利温度计落库来源、财报日历来源标注、企业利润来源标记、
+      // 刷新摘要里记录的切备；没有实证的写目录默认主源）。
+      const healthByStage = new Map(stageHealth.map((s) => [s.stage, s]));
+      const liveSourceCounts = new Map<string, number>();
+      for (const r of liveRows) {
+        if (r.source) liveSourceCounts.set(r.source, (liveSourceCounts.get(r.source) ?? 0) + 1);
+      }
+      const liveActive = [...liveSourceCounts.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .map(([src, n]) => `${src} ${n} 条`)
+        .join(" · ");
+      const earningsActive = calSourceRows
+        .filter((r) => r.source.includes("财报日历"))
+        .map((r) => `${r.source} ${Number(r.n)} 条`)
+        .join(" · ");
+      const pricesDetail = healthByStage.get("prices")?.detail ?? "";
+      const cloudCnDetail = healthByStage.get("cloud-cn")?.detail ?? "";
+      const activeOverride: Record<string, string> = {
+        "live-quotes": liveActive ? `当前落库报价：${liveActive}` : "",
+        usdcny: pricesDetail.includes("Frankfurter")
+          ? "Frankfurter 备用源（最近一轮主源失败已切备）"
+          : pricesDetail.includes("Currency-api")
+            ? "Currency-api 备用源（最近一轮主源失败已切备）"
+            : "",
+        "vol-indices": pricesDetail.includes("CBOE 官方")
+          ? "CBOE 官方 CSV 备用源（最近一轮主源失败已切备）"
+          : "",
+        "dividend-temp": divRows[0]?.source ? `${divRows[0].source}（${divRows[0].date} 落库）` : "",
+        "bea-profits": cpSource === "bea" ? "BEA 官方 API 直连" : "FRED CP 镜像",
+        "earnings-calendar": earningsActive ? `当前日历行：${earningsActive}` : "",
+        "cloud-cn": cloudCnDetail.includes("腾讯行情批量")
+          ? "中证官网名单 + 腾讯行情盘中涨跌"
+          : cloudCnDetail.includes("东财 push2 批量")
+            ? "中证官网名单 + 东财 push2 盘中涨跌"
+            : "",
+      };
+      const fwdCount = Number(fwdRows[0]?.n ?? 0);
+      const fwdLatest = fwdRows[0]?.latest ?? "";
+      const sources = SOURCE_CATALOG.map((entry) => {
+        const { active: defaultActive, ...catalogFields } = entry;
+        if (entry.stage === "manual") {
+          return {
+            ...catalogFields,
+            stageLabel: "手工录入",
+            status: fwdCount > 0 ? "manual" : "never",
+            finishedAt: "",
+            lastOkAt: "",
+            detail:
+              fwdCount > 0
+                ? `已录入 ${fwdCount} 条，最新一期 ${fwdLatest}`
+                : "尚无录入记录",
+            activeSource: defaultActive,
+          };
+        }
+        const health = healthByStage.get(entry.stage);
+        return {
+          ...catalogFields,
+          stageLabel: health?.label ?? entry.stage,
+          status: health?.status ?? "never",
+          finishedAt: health?.finishedAt ?? "",
+          lastOkAt: health?.lastOkAt ?? "",
+          detail: health?.detail ?? "尚无刷新记录",
+          activeSource: activeOverride[entry.id] || defaultActive,
+        };
+      });
+      const cloudCount = (m: string) => Number(cloudRows.find((r) => r.market === m)?.n ?? 0);
+      const secretOf = (name: string) => secretRows.find((r) => r.name === name);
+      const channelLabels: Record<string, string> = { bark: "Bark 推送", email: "邮件", sms: "短信", voice: "电话" };
+      return {
+        generatedAt: new Date().toISOString(),
+        coverage,
+        totals: {
+          seriesCount: coverage.length,
+          totalPoints: coverage.reduce((a, c) => a + c.points, 0),
+          latestDataDate: coverage.reduce((a, c) => (c.to > a ? c.to : a), ""),
+          cloudUs: cloudCount("us"),
+          cloudNdx: cloudCount("ndx"),
+          cloudDow: cloudCount("dow"),
+          cloudRut: cloudCount("rut"),
+          cloudCn: cloudCount("cn"),
+          workbenchPool: Number(poolRows[0]?.n ?? 0),
+          calendarEvents: Number(calRows[0]?.n ?? 0),
+          chronicleDatasets: chronRows.filter((r) => !r.key.startsWith("_")).length,
+          dividendTempDate: divRows[0]?.date ?? "",
+          dividendTempValue: divRows[0]?.value ?? null,
+          liveQuotes: liveRows.length,
+          liveLatestQuoteTime: liveRows.reduce((a, r) => (r.quoteTime > a ? r.quoteTime : a), ""),
+        },
+        stages,
+        sources,
+        backupSources: BACKUP_SOURCES.map((s) => ({
+          ...s,
+          lastOkAt: backupStatus[s.id]?.lastOkAt ?? "",
+          lastFailAt: backupStatus[s.id]?.lastFailAt ?? "",
+          lastDetail: backupStatus[s.id]?.lastDetail ?? "",
+          lastUsedFor: backupStatus[s.id]?.lastUsedFor ?? "",
+        })),
+        secrets: [
+          { id: "fred", label: "FRED API key", configured: Boolean(secretOf("fred_api_key")), updatedAt: secretOf("fred_api_key")?.updatedAt ?? "" },
+          { id: "bea", label: "BEA API key", configured: Boolean(secretOf("bea_api_key")), updatedAt: secretOf("bea_api_key")?.updatedAt ?? "" },
+        ],
+        thresholds,
+        refreshLogs: [
+          ...logs.filter((l) => l.stage !== "live").slice(0, 60),
+          ...logs.filter((l) => l.stage === "live").slice(0, 20),
+        ]
+          .sort((a, b) => b.id - a.id)
+          .map((l) => ({
+          id: l.id,
+          stage: l.stage || "legacy",
+          label: l.stage === "live" ? "实时报价层" : (STAGE_LABELS[l.stage || "legacy"] ?? (l.stage || "历史刷新")),
+          status: l.status,
+          detail: l.detail,
+          finishedAt: l.finishedAt.toISOString(),
+        })),
+        alertLogs: alertRows.map((r) => ({
+          id: r.id,
+          createdAt: r.createdAt,
+          channel: r.channel,
+          label: channelLabels[r.channel] ?? r.channel,
+          kind: r.kind,
+          metric: r.metric,
+          level: r.level,
+          targetMasked: r.targetMasked,
+          status: r.status,
+          detail: r.detail,
+        })),
+      };
+    },
+  }),
+
+  clearApiKey: defineAction({
+    description:
+      "清除已保存的 FRED 或 BEA API 密钥（仅所有者）：从服务端密钥表删除该行，相关序列下一次刷新起回退官方备用源/标注密钥未配置；不回显任何密钥值。",
+    request: z.object({ which: z.enum(["fred", "bea"]) }),
+    response: z.object({ ok: z.boolean(), which: z.string(), cleared: z.boolean() }),
+    async handler(ctx, args) {
+      if (!ctx.viewer?.isOwner) throw new Error("只有所有者可以修改 API key。");
+      const db = ctx.db<typeof schema>();
+      const name = args.which === "fred" ? "fred_api_key" : "bea_api_key";
+      const before = await db
+        .select({ name: schema.serverSecrets.name })
+        .from(schema.serverSecrets)
+        .where(eq(schema.serverSecrets.name, name));
+      await db.delete(schema.serverSecrets).where(eq(schema.serverSecrets.name, name));
+      ctx.invalidateQueries();
+      return { ok: true, which: args.which, cleared: before.length > 0 };
+    },
+  }),
+
+  probeBackupSource: defineAction({
+    description:
+      "手动实测一个已接入的备用数据源（Frankfurter / Currency-api / CBOE 官方 CSV，仅所有者）：真实发起一次拉取并把成功/失败与真实数值写入后台数据源状态，不改动任何已存序列。",
+    request: z.object({ id: z.enum(["frankfurter", "currency-api", "cboe-vol-csv"]) }),
+    response: z.object({ ok: z.boolean(), id: z.string(), detail: z.string(), elapsedMs: z.number() }),
+    async handler(ctx, args) {
+      if (!ctx.viewer?.isOwner) throw new Error("管理后台仅所有者可操作。");
+      const t0 = Date.now();
+      try {
+        const detail = await probeBackupSource(args.id);
+        await recordBackupStatus(ctx, args.id, true, detail, "后台手动实测");
+        ctx.invalidateQueries();
+        return { ok: true, id: args.id, detail, elapsedMs: Date.now() - t0 };
+      } catch (e) {
+        const detail = `实测失败：${e instanceof Error ? e.message : String(e)}`;
+        await recordBackupStatus(ctx, args.id, false, detail, "后台手动实测");
+        ctx.invalidateQueries();
+        return { ok: false, id: args.id, detail, elapsedMs: Date.now() - t0 };
       }
     },
   }),

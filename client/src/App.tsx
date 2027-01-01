@@ -8,7 +8,9 @@ const FIELDS = actionFields<typeof Actions>();
 import { FreshLine, LiveDot, ScrollHint, SectionHead, fmt, isIntradayPrint, liveQuoteMap, liveTimeText, signed, stageTimeText, useLiveQuotes } from "./shared";
 import { CloudView } from "./cloud/CloudView";
 import { WorkbenchView } from "./WorkbenchView";
+import { AdminView } from "./AdminView";
 import { cloudBreadth } from "./cloud/utils";
+import { patchUiState, readUiState, restoreScrollPosition, saveViewScroll } from "./ui-state";
 
 type Dashboard = ApiResponse<typeof api, "getDashboard">;
 type Instrument = Dashboard["instruments"][number];
@@ -18,7 +20,7 @@ type Fib = Dashboard["fibs"][number];
 type Indicator = Dashboard["derived"][number];
 type Stats = NonNullable<Indicator["stats"]>;
 
-type View = "overview" | "workbench" | "cloud" | "chronicle" | "bonds" | "us" | "ussec" | "usdiv" | "cn" | "cnsec" | "hk" | "gold" | "macro" | "wallst" | "portfolio" | "calendar" | "history" | "signals" | "bottomtop" | "aihw" | "methods";
+type View = "overview" | "workbench" | "cloud" | "chronicle" | "bonds" | "us" | "ussec" | "usdiv" | "cn" | "cnsec" | "hk" | "gold" | "macro" | "wallst" | "portfolio" | "calendar" | "history" | "signals" | "bottomtop" | "aihw" | "methods" | "admin";
 type BondTab = "rate" | "credit" | "money";
 
 // ---------------------------------------------------------------------------
@@ -41,7 +43,7 @@ const WindowCtx = createContext<{ days: number; label: string }>({ days: 500, la
 // 窗口切换器（在这些页上切换窗口对页面内容毫无作用，只会白白重拉
 // 一遍 getDashboard）。其余页面（总览与各图表模块页）的图表与百分位
 // 都由同一个 windowDays 驱动，切换器只在那些页出现。
-const WINDOWLESS_VIEWS: View[] = ["workbench", "cloud", "chronicle", "calendar", "methods", "aihw"];
+const WINDOWLESS_VIEWS: View[] = ["workbench", "cloud", "chronicle", "calendar", "methods", "aihw", "admin"];
 
 function useWindowLabel(): string {
   return useContext(WindowCtx).label;
@@ -763,9 +765,23 @@ function SvgLineChart({
   const yAt = (v: number) => T + plotH * (1 - (v - lo) / (hi - lo));
   const ticks = niceTicks(lo, hi);
   const labelStep = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(plotW / 80))));
+  const rawIdx: number[] = [];
+  for (let i = 0; i < n; i += labelStep) rawIdx.push(i);
+  if (rawIdx[rawIdx.length - 1] !== n - 1) rawIdx.push(n - 1);
+  // Minimum pixel spacing (2026-12-31 deep test): appending the
+  // last point unconditionally put its label right beside the
+  // previous tick on short series (AI-hardware 8 snapshots:
+  // "2026-12-28" and "2026-12-30" overlapped). Keep first/last,
+  // drop any middle label closer than 64px to a kept neighbour.
   const xIdx: number[] = [];
-  for (let i = 0; i < n; i += labelStep) xIdx.push(i);
-  if (xIdx[xIdx.length - 1] !== n - 1) xIdx.push(n - 1);
+  for (const i of rawIdx) {
+    const prev = xIdx[xIdx.length - 1];
+    if (prev != null && i !== n - 1 && xAt(i) - xAt(prev) < 64) continue;
+    if (prev != null && i === n - 1 && prev !== 0 && xAt(i) - xAt(prev) < 64) {
+      xIdx.pop();
+    }
+    xIdx.push(i);
+  }
   const onPointer = (e: ReactPointerEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
@@ -1652,13 +1668,91 @@ function WatchPeBlock({ pe, peStatus }: { pe: WatchPe | null; peStatus: WatchPeS
   );
 }
 
+/** 总览五大资产卡 (2026-12-30 full self-test): same intraday
+ *  overlay as InstrumentCard — while the market is open the
+ *  headline is the live print rolling on the 15s poll, not the
+ *  hourly-refresh intraday snapshot stored as today's daily
+ *  point (标普500 sat at 7,398.22 +0.07% while the ticker read
+ *  7,386.50 -0.09%). Percentile stays daily-close caliber.
+ *  cn10y's change field carries bp, so its live delta is
+ *  recomputed from price - prevClose. */
+function HeroCard({ h, winLabelText, wide }: { h: Dashboard["hero"][number]; winLabelText: string; wide: boolean }) {
+  const liveQ = useLiveQuotes();
+  const live = liveQuoteMap(liveQ.data).get(h.key);
+  const liveIntraday = live ? isIntradayPrint(live, liveQ.data?.markets) : false;
+  const value = liveIntraday && live ? live.price : h.value;
+  const change =
+    liveIntraday && live
+      ? h.key === "cn10y"
+        ? live.prevClose != null
+          ? (live.price - live.prevClose) * 100
+          : null
+        : live.changePct
+      : h.changePct;
+  const dateText = liveIntraday && live ? `盘中 ${liveTimeText(live.quoteTime)} · 实时` : h.date;
+  return (
+    <div className={`${wide ? "col-span-2 " : ""}rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 sm:col-span-1`}>
+      <div className="truncate text-xs text-[var(--dim)]">{h.name}</div>
+      <div className="mt-1 font-serif-sc text-xl font-bold leading-none tracking-tight text-[var(--text)]">
+        {fmt(value, h.decimals)}
+        <span className="ml-0.5 text-xs font-normal text-[var(--dim)]">{h.unit}</span>
+      </div>
+      <div className="mt-1.5 text-xs">
+        {h.key === "cn10y" ? (
+          <span className={change != null ? moveColor(change) : ""}>
+            {change != null ? `${signed(change, 1)} bp` : ""} · {dateText}
+          </span>
+        ) : (
+          <span className={change != null ? moveColor(change) : "text-[var(--dim)]"}>
+            {change != null ? `${signed(change, 2)}%` : "—"}{" "}
+            <span className="text-[var(--dim)]">· {dateText}</span>
+          </span>
+        )}
+      </div>
+      {h.partial && !liveIntraday ? (
+        <div className="mt-1">
+          <span className="inline-block rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-[11px] font-medium leading-tight text-[var(--gold)]">
+            盘中快照，未收盘
+          </span>
+        </div>
+      ) : null}
+      {h.percentile != null ? (
+        <div className="mt-2">
+          <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--dim)]">
+            <span>{h.invert ? "历史百分位" : "价格历史位置"} {h.percentile}</span>
+            <LabelChip label={h.label} invert={h.invert} />
+          </div>
+          <PctBar percentile={h.percentile} height="h-1.5" invert={h.invert} />
+          <div className="mt-1 text-[11px] leading-snug text-[var(--dim)]">
+            {h.count != null ? `${winLabelText} · 样本 ${h.count} 个交易日` : "样本天数暂无"}
+          </div>
+        </div>
+      ) : (
+        <div className="mt-2 text-[11px] leading-snug text-[var(--dim)]">样本天数暂无</div>
+      )}
+    </div>
+  );
+}
+
 function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; goMethod: (id: string) => void; pe?: WatchPe | null; peStatus?: WatchPeStatus }) {
   const winLabel = useWindowLabel();
-  // 盘中实时层：现价单独一行，与上方日线收盘分开标注，历史百分位
-  // 仍按收盘口径。无实时报价的卡片不显示这一行。
+  // 盘中实时层 (2026-12-30 full self-test): while the market is
+  // open the headline price/change ARE the live print, rolling
+  // silently on the 15s poll. Before, the headline was the
+  // stored daily point — during the US session that point is an
+  // intraday snapshot written by the last hourly refresh, so
+  // the big number sat stale (标普500 7,398.22 +0.07%) above a
+  // small 盘中现价 line saying 7,386.50 -0.09%, and the owner
+  // read it as 页面没数据. Percentiles/stats below stay on the
+  // daily-close caliber and keep saying so. Off-session the
+  // headline is the stored close with the 最近价 line under it.
   const liveQ = useLiveQuotes();
   const live = liveQuoteMap(liveQ.data).get(inst.key);
   const liveIntraday = live ? isIntradayPrint(live, liveQ.data?.markets) : false;
+  const headPrice = liveIntraday && live ? live.price : inst.price;
+  const headChange = liveIntraday && live ? live.changePct : inst.changePct;
+  const headDate =
+    liveIntraday && live ? `盘中 ${liveTimeText(live.quoteTime)}` : inst.date;
   const { days: windowDays } = useContext(WindowCtx);
   const [open, setOpen] = useState(false);
   // Charts are lazy: the dashboard payload carries only numbers and
@@ -1702,35 +1796,39 @@ function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; go
         </div>
         <div className="text-right">
           <div className="font-serif-sc text-2xl font-bold leading-none text-[var(--text)]">
-            {fmt(inst.price, inst.decimals)}
+            {fmt(headPrice, inst.decimals)}
             <span className="ml-1 text-xs font-normal text-[var(--dim)]">{inst.unit}</span>
           </div>
           {CN_ETF_PROXY_KEYS.has(inst.key) ? (
             <div className="mt-1 text-[11px] leading-snug text-[var(--dim)]">ETF 代理 · 非指数点位</div>
           ) : null}
-          <div className={`mt-1 text-sm font-medium ${inst.changePct != null ? moveColor(inst.changePct) : "text-[var(--dim)]"}`}>
-            {inst.changePct != null ? (
+          <div className={`mt-1 text-sm font-medium ${headChange != null ? moveColor(headChange) : "text-[var(--dim)]"}`}>
+            {headChange != null ? (
               <>
-                {signed(inst.changePct, 2)}% <span className="font-normal text-[var(--dim)]">· {inst.date}</span>
+                {signed(headChange, 2)}%{" "}
+                <span className="font-normal text-[var(--dim)]">
+                  · {headDate}
+                  {liveIntraday ? " · 实时" : ""}
+                </span>
               </>
             ) : (
               <>
-                — <span className="font-normal text-[var(--dim)]">· {inst.date}</span>
+                — <span className="font-normal text-[var(--dim)]">· {headDate}</span>
               </>
             )}
           </div>
           {inst.changeNote ? <div className="mt-0.5 text-[11px] leading-snug text-[var(--gold)]">{inst.changeNote}</div> : null}
-          {inst.partial ? (
+          {inst.partial && !liveIntraday ? (
             <div className="mt-1">
               <span className="inline-block rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-[11px] font-medium leading-tight text-[var(--gold)]">
                 盘中快照，未收盘
               </span>
             </div>
           ) : null}
-          {live ? (
+          {live && !liveIntraday ? (
             <div className="mt-1.5 flex items-center justify-end gap-1.5 text-xs">
               <LiveDot intraday={liveIntraday} />
-              <span className="text-[var(--dim)]">{liveIntraday ? "盘中现价" : "最近价"}</span>
+              <span className="text-[var(--dim)]">最近价</span>
               <span className="font-semibold text-[var(--text)]">{fmt(live.price, inst.decimals)}</span>
               {live.changePct != null ? (
                 <span className={`font-medium ${moveColor(live.changePct)}`}>{signed(live.changePct, 2)}%</span>
@@ -3838,7 +3936,7 @@ function MethodLibrary({ stages }: { stages?: Dashboard["stages"] }) {
         </p>
         <dl className="mt-3 space-y-1.5 text-sm leading-relaxed">
           {[
-            ["盘中实时（15秒轮询 · 后台2分钟）", "标的池现价/涨跌与30日盘中极值、收益矩阵全列滚动、周K RSI盘中预估、核心指数、全部行情卡现价、黄金/白银/原油、美元指数与汇率、VIX/VXN（含90日盘中极值）、CNN恐惧贪婪（源站节奏）、中美债收益率盘中值、云图当日涨跌（≤4分钟）"],
+            ["盘中实时（15秒轮询 · 后台2分钟）", "标的池现价/涨跌与30日盘中极值、收益矩阵全列滚动、周K RSI盘中预估、核心指数、全部行情卡现价、黄金/白银/原油、美元指数与汇率、VIX（新浪实时）、CNN恐惧贪婪（源站节奏）；VXN 无实时源、Yahoo 延时约15分钟（90日盘中极值同为日线口径）、中美债收益率盘中值、云图当日涨跌（≤4分钟）"],
             ["每日（收盘后）", "南方基金红利温度计（官方约16:35出当日值）、日线历史序列与百分位/RSI/收益矩阵区间列、云图区间涨跌与均线距离、财报与大事日历、AI硬件现货"],
             ["每周 / 每月 / 按发布节奏", "ETF周度PE、前瞻PE（FactSet周报/Siblis月度手工录入）、宏观与FRED/BEA（CPI/PCE/失业率/企业利润等按官方发布）、FINRA保证金（月度）、美股编年史（源站更新时）"],
             ["每小时全量", "全部历史序列、信号、估值与各模块分块刷新（原有节奏保留）；非交易时段实时层自动降频，只保留最近价并标注时间"],
@@ -5479,6 +5577,7 @@ const NAV: { id: View; label: string }[] = [
   { id: "bottomtop", label: "抄底逃顶" },
   { id: "aihw", label: "AI硬件现货" },
   { id: "methods", label: "方法库" },
+  { id: "admin", label: "数据源总览" },
 ];
 
 // ---------------------------------------------------------------------------
@@ -5677,27 +5776,31 @@ function ApiKeysForm() {
 // (Beijing); a pulsing dot means the print is from the live session.
 // ---------------------------------------------------------------------------
 
-const LIVE_STRIP: { key: string; label: string; decimals: number; suffix?: string }[] = [
-  { key: "sse", label: "上证", decimals: 2 },
-  { key: "csi300idx", label: "沪深300", decimals: 2 },
-  { key: "chinextidx", label: "创业板", decimals: 2 },
-  { key: "hsi", label: "恒生", decimals: 2 },
-  { key: "spx", label: "标普500", decimals: 2 },
-  { key: "ndx", label: "纳指100", decimals: 2 },
-  { key: "gold", label: "COMEX金", decimals: 1 },
-  { key: "usdcny", label: "美元/人民币", decimals: 4 },
-  { key: "vix", label: "VIX", decimals: 2 },
-  { key: "cn10y", label: "中债10Y", decimals: 3, suffix: "%" },
-  { key: "us10y", label: "美债10Y", decimals: 3, suffix: "%" },
-  { key: "cnn", label: "CNN恐惧贪婪", decimals: 1 },
+const LIVE_STRIP: { key: string; label: string; decimals: number; suffix?: string; w: number }[] = [
+  { key: "sse", label: "上证", decimals: 2, w: 8 },
+  { key: "csi300idx", label: "沪深300", decimals: 2, w: 8 },
+  { key: "chinextidx", label: "创业板", decimals: 2, w: 8 },
+  { key: "hsi", label: "恒生", decimals: 2, w: 9 },
+  { key: "spx", label: "标普500", decimals: 2, w: 8 },
+  { key: "ndx", label: "纳指100", decimals: 2, w: 9 },
+  { key: "gold", label: "COMEX金", decimals: 1, w: 7 },
+  { key: "usdcny", label: "美元/人民币", decimals: 4, w: 6 },
+  { key: "vix", label: "VIX", decimals: 2, w: 6 },
+  { key: "cn10y", label: "中债10Y", decimals: 3, suffix: "%", w: 6 },
+  { key: "us10y", label: "美债10Y", decimals: 3, suffix: "%", w: 6 },
+  { key: "cnn", label: "CNN恐惧贪婪", decimals: 1, w: 5 },
 ];
 
 function LiveStrip() {
   const liveQ = useLiveQuotes();
   const map = liveQuoteMap(liveQ.data);
   const items = LIVE_STRIP.map((it) => ({ ...it, q: map.get(it.key) })).filter((it) => it.q);
-  if (items.length === 0) return null;
   const markets = liveQ.data?.markets;
+  // Reserved height before first quotes land (2026-12-30, owner:
+  // 页面还是有刷新）: the strip appearing must not push content.
+  if (items.length === 0) {
+    return <div aria-hidden className="min-h-[33px] border-t border-[var(--border-soft)] bg-[var(--inset)]" />;
+  }
   return (
     <div className="border-t border-[var(--border-soft)] bg-[var(--inset)]">
       <div
@@ -5728,6 +5831,50 @@ function LiveStrip() {
   );
 }
 
+// Masthead live status as a leaf subscriber (2026-12-30, owner:
+// 你怎么还会自动刷新): the App root used to subscribe to the 15s
+// live poll just for this timestamp, re-rendering the whole page
+// (workbench included) on every tick. Now only this line updates,
+// and only when a quote actually changed (stabilizeLive).
+function WbMastheadStatus({ fallbackUpdatedAt }: { fallbackUpdatedAt: string }) {
+  const liveQ = useLiveQuotes();
+  const markets = liveQ.data?.markets;
+  const anyOpen = Boolean(markets && (markets.cn || markets.hk || markets.us || markets.futures));
+  const updatedAt = liveQ.data?.fetchedAt || fallbackUpdatedAt;
+  if (!updatedAt) return <>数据载入中…</>;
+  return (
+    <>
+      数据更新于{" "}
+      <span
+        className="wb1-num text-[var(--dim)]"
+        title={new Date(updatedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}
+      >
+        {new Date(updatedAt).toLocaleString("zh-CN", {
+          timeZone: "Asia/Shanghai",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+        })}
+      </span>
+      {" · "}
+      {anyOpen ? "盘中实时" : "最近报价"}
+    </>
+  );
+}
+
+function ConsoleUpdatedText({ dataUpdatedAt }: { dataUpdatedAt: string }) {
+  const liveQ = useLiveQuotes();
+  if (dataUpdatedAt) {
+    return <>数据更新于 {new Date(dataUpdatedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}</>;
+  }
+  if (liveQ.data?.fetchedAt) {
+    return <>实时报价更新于 {new Date(liveQ.data.fetchedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}</>;
+  }
+  return <>数据载入中…</>;
+}
+
 // 交易工作台行情条 (2026-12-24): UI 测试版一的 marquee ticker at
 // its original values — 46s loop, pause on touch, not sticky
 // (owner: 往下滑后不要上面的滑动条了）— fed by the same live
@@ -5738,7 +5885,6 @@ function WbTicker() {
   const liveQ = useLiveQuotes();
   const map = liveQuoteMap(liveQ.data);
   const items = LIVE_STRIP.map((it) => ({ ...it, q: map.get(it.key) })).filter((it) => it.q);
-  if (items.length === 0) return null;
   const markets = liveQ.data?.markets;
   const open = [
     markets?.cn ? "A股" : null,
@@ -5747,34 +5893,90 @@ function WbTicker() {
     markets?.futures ? "期货" : null,
   ].filter(Boolean) as string[];
   const status = open.length > 0 ? `${open.join(" · ")}交易中` : "休市 · 最近价";
+  // Pixel-offset marquee (2026-12-30, owner: 页面还是有刷新）:
+  // the old CSS translateX(-50%) loop lurched on every 15s poll
+  // that changed a tick's text width (the % is of the new track
+  // width). Here the offset lives in a ref in px and is never
+  // reset by a data swap; tick inner widths are fixed in ch, so
+  // digits change in place and the strip glides uninterrupted.
+  // Speed keeps the test build's ~46s per loop. Pauses on
+  // hover/touch/focus and under prefers-reduced-motion.
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const offsetRef = useRef(0);
+  const halfRef = useRef(0);
+  const pausedRef = useRef(false);
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track) return;
+    const measure = () => {
+      halfRef.current = track.scrollWidth / 2;
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(track);
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      return () => ro.disconnect();
+    }
+    let raf = 0;
+    let last = performance.now();
+    const step = (now: number) => {
+      const dt = Math.min(50, now - last);
+      last = now;
+      const half = halfRef.current;
+      if (!pausedRef.current && half > 0) {
+        offsetRef.current = (offsetRef.current + (half / 46_000) * dt) % half;
+        track.style.transform = `translate3d(${-offsetRef.current}px, 0, 0)`;
+      }
+      raf = window.requestAnimationFrame(step);
+    };
+    raf = window.requestAnimationFrame(step);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, []);
   const ticks = (copy: number) => (
     <div key={copy} className="flex" aria-hidden={copy > 0 || undefined}>
       <span className="wb1-tick" title={liveQ.data?.note}>
         {open.length > 0 ? <span aria-hidden className="wb1-live-dot" /> : null}
-        <span className="text-[var(--gold)]">{status}</span>
+        <span className="inline-block min-w-[12ch] text-[var(--gold)]">{status}</span>
       </span>
-      {items.map(({ key, label, decimals, suffix, q }) =>
+      {items.map(({ key, label, decimals, suffix, w, q }) =>
         q ? (
           <span key={key} className="wb1-tick" title={`${label} · 报价时间 ${liveTimeText(q.quoteTime, true)}（北京时间）`}>
             <span className="text-[var(--dim)]">{label}</span>
-            <span className={`wb1-num text-[14.5px] font-semibold transition-colors duration-300 ${priceColor(q.changePct)}`}>
+            <span
+              className={`wb1-num inline-block text-right text-[14.5px] font-semibold ${priceColor(q.changePct)}`}
+              style={{ minWidth: `${w}ch` }}
+            >
               {fmt(q.price, decimals)}
               {suffix ?? ""}
             </span>
-            {q.changePct != null ? (
-              <span className={`wb1-num text-[12.5px] ${moveColor(q.changePct)}`}>
-                {signed(q.changePct, 2)}%
-              </span>
-            ) : null}
-            <span className="wb1-num text-[10px] text-[var(--faint)]">{liveTimeText(q.quoteTime)}</span>
+            <span className={`wb1-num inline-block min-w-[7ch] text-right text-[12.5px] ${moveColor(q.changePct ?? 0)}`}>
+              {q.changePct != null ? `${signed(q.changePct, 2)}%` : ""}
+            </span>
+            <span className="wb1-num inline-block min-w-[5ch] text-[10px] text-[var(--faint)]">{liveTimeText(q.quoteTime)}</span>
           </span>
         ) : null,
       )}
     </div>
   );
   return (
-    <div className="wb1-ticker" aria-label="实时行情条">
-      <div className="wb1-ticker-track">
+    <div
+      className="wb1-ticker"
+      aria-label="实时行情条"
+      onPointerEnter={() => { pausedRef.current = true; }}
+      onPointerLeave={() => { pausedRef.current = false; }}
+      onTouchStart={() => { pausedRef.current = true; }}
+      onTouchEnd={() => { pausedRef.current = false; }}
+      onTouchCancel={() => { pausedRef.current = false; }}
+      onFocus={() => { pausedRef.current = true; }}
+      onBlur={() => { pausedRef.current = false; }}
+    >
+      {/* Height is reserved by .wb1-ticker min-height even before
+          the first quotes land, so data arrival never pushes the
+          page down. */}
+      <div className="wb1-ticker-track" ref={trackRef}>
         {ticks(0)}
         {ticks(1)}
       </div>
@@ -5837,7 +6039,7 @@ function ThemeToggle({
         aria-label={dark ? "切换到经典配色" : "切换到深色配色"}
         title={dark ? "切换到经典配色" : "切换到深色配色"}
         onClick={() => onChange(dark ? "classic" : "dark")}
-        className="group inline-flex min-h-11 shrink-0 items-center gap-2 rounded-full border border-[var(--wb1-line)] bg-[color-mix(in_srgb,var(--surface-2)_62%,transparent)] py-1.5 pl-3 pr-3.5 shadow-[inset_0_1px_0_rgb(255_255_255/0.06),0_6px_18px_-10px_rgb(0_0_0/0.55)] backdrop-blur-md transition-all duration-300 hover:border-[var(--gold)] active:scale-[0.97] sm:min-h-9"
+        className="group inline-flex min-h-11 shrink-0 items-center gap-2 rounded-full border border-[var(--wb1-line)] bg-[color-mix(in_srgb,var(--surface-2)_62%,transparent)] py-1.5 pl-3 pr-3.5 shadow-[inset_0_1px_0_rgb(255_255_255/0.06),0_6px_18px_-10px_rgb(0_0_0/0.55)] transition-colors duration-200 hover:border-[var(--gold)] active:scale-[0.97] sm:min-h-9"
       >
         {dark ? (
           <svg aria-hidden viewBox="0 0 24 24" className="h-[15px] w-[15px] shrink-0 text-[var(--gold)] transition-transform duration-500 group-hover:-rotate-12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -5853,8 +6055,8 @@ function ThemeToggle({
           {dark ? "深色" : "经典"}
         </span>
         <span aria-hidden className="flex items-center gap-1">
-          <span className={`h-1 w-1 rounded-full transition-colors duration-300 ${dark ? "bg-[var(--gold)]" : "bg-[var(--faint)] opacity-50"}`} />
-          <span className={`h-1 w-1 rounded-full transition-colors duration-300 ${dark ? "bg-[var(--faint)] opacity-50" : "bg-[var(--gold)]"}`} />
+          <span className={`h-1 w-1 rounded-full ${dark ? "bg-[var(--gold)]" : "bg-[var(--faint)] opacity-50"}`} />
+          <span className={`h-1 w-1 rounded-full ${dark ? "bg-[var(--faint)] opacity-50" : "bg-[var(--gold)]"}`} />
         </span>
       </button>
     );
@@ -5894,8 +6096,35 @@ export function App() {
     setTheme(t);
   };
   // 交易工作台 is the first tab and the landing view (owner request
-  // 2026-12-23); 总览 follows it.
-  const [view, setView] = useState<View>("workbench");
+  // 2026-12-23); 总览 follows it. 刷新/重开恢复上次停留的标签页
+  // (2026-12-30, owner: 怎么又刷新回首页了) — only a first-ever
+  // open (no saved state) lands on 交易工作台.
+  const [view, setView] = useState<View>(() => {
+    const saved = readUiState().view;
+    return NAV.some((n) => n.id === saved) ? (saved as View) : "workbench";
+  });
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const restoringScrollRef = useRef(false);
+  const restoreCancelRef = useRef<(() => void) | null>(null);
+  const mainScroller = () =>
+    document.querySelector<HTMLElement>("[data-generated-space-root]");
+  // Persist the tab synchronously on switch (not in an effect), and
+  // save the outgoing page's scroll first, so a refresh at any
+  // moment reopens exactly here.
+  const changeView = (next: View) => {
+    // A tab switch ends any in-flight scroll restore first —
+    // otherwise its retry loop would re-apply the old tab's
+    // position onto the new page.
+    restoreCancelRef.current?.();
+    restoreCancelRef.current = null;
+    if (!restoringScrollRef.current) {
+      const scroller = mainScroller();
+      saveViewScroll(viewRef.current, scroller ? scroller.scrollTop : window.scrollY);
+    }
+    patchUiState({ view: next });
+    setView(next);
+  };
   // Stale-while-revalidate entry: the last visit's dashboard snapshot
   // (localStorage, this browser only) seeds the first render — the
   // console opens on stored data instantly, then the query refetches
@@ -5922,10 +6151,10 @@ export function App() {
     enabled: DASH_VIEWS.includes(view),
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
+    notifyOnChangeProps: ["data", "error"],
     initialData: seedForWindow?.data,
     initialDataUpdatedAt: seedForWindow?.at,
   });
-  const liveQ = useLiveQuotes();
   const dashData = dash.data;
   const dashUpdatedAt = dash.dataUpdatedAt;
   useEffect(() => {
@@ -5941,6 +6170,7 @@ export function App() {
     enabled: view === "cloud" || view === "cn",
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
+    notifyOnChangeProps: ["data", "error"],
     // 云图当日涨跌随实时层盘中更新（服务端 ≤4 分钟写一次），页面
     // 打开时每分钟重读；切后台自动暂停（默认不后台轮询）。
     refetchInterval: view === "cloud" || view === "cn" ? 60_000 : false,
@@ -5951,6 +6181,7 @@ export function App() {
     enabled: view === "chronicle",
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
+    notifyOnChangeProps: ["data", "error"],
   });
   // V-2-2a: watchlist PE percentiles are an on-demand read like the
   // cloud detail drawer (same server pipeline), fetched only when the
@@ -5962,6 +6193,7 @@ export function App() {
     enabled: view === "us",
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
+    notifyOnChangeProps: ["data", "error"],
   });
   const watchPeByKey = new Map((watchPeQ.data?.items ?? []).map((it) => [it.key, it]));
   const watchPeStatus: WatchPeStatus = watchPeQ.isError ? "error" : watchPeQ.data ? "ready" : "loading";
@@ -6046,7 +6278,7 @@ export function App() {
     if (/could not confirm/i.test(msg)) return "源站响应超时，本次结果未确认";
     if (/timed out|timeout|abort/i.test(msg)) return "源站超时";
     if (/failed to fetch|network|ECONNRESET|socket/i.test(msg)) return "网络连接失败";
-    if (/^[ -]+$/.test(msg) && msg.length > 40) return "源站请求失败";
+    if (/^[\u0000-\x7f]+$/.test(msg) && msg.length > 40) return "源站请求失败";
     return msg;
   };
   async function runStagePool<T>(items: T[], size: number, fn: (item: T) => Promise<void>): Promise<void> {
@@ -6275,14 +6507,9 @@ export function App() {
   // D-Lock: skipped stages are terminal (the other run owns them) but
   // never failures — they stay out of the retry set and the banner's
   // failure count, and count toward progress so the bar reaches N/N.
-  const skippedStages = REFRESH_STAGES.filter((s) => run?.states[s.id] === "skipped");
   // Retry covers every block that did not fully succeed — failed AND
   // partially updated blocks alike.
   const retryStages = REFRESH_STAGES.filter((s) => run?.states[s.id] === "error" || run?.states[s.id] === "partial");
-  const okStageCount = REFRESH_STAGES.filter((s) => run?.states[s.id] === "ok").length;
-  const doneCount = REFRESH_STAGES.filter(
-    (s) => run?.states[s.id] === "ok" || run?.states[s.id] === "partial" || run?.states[s.id] === "error" || run?.states[s.id] === "skipped",
-  ).length;
   const isDoneState = (id: RefreshStageId) =>
     run?.states[id] === "ok" || run?.states[id] === "partial" || run?.states[id] === "error" || run?.states[id] === "skipped";
   const coreDone = (run?.coreIds ?? []).filter(isDoneState).length;
@@ -6302,21 +6529,82 @@ export function App() {
   const refreshBtnDisabled = (run?.running ?? false) && run?.coreSecs == null;
 
   const goMethod = (id: string) => {
-    setView("methods");
+    changeView("methods");
     window.setTimeout(() => {
       document.getElementById(`method-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
     }, 60);
   };
 
+  // On open, restore the saved scroll position of the restored tab
+  // (content may still be loading — restoreScrollPosition retries
+  // until the page is tall enough, and yields to any user gesture).
+  // Scroll-saving is suppressed meanwhile so clamped intermediate
+  // positions never overwrite the saved one.
+  useEffect(() => {
+    // 比值总览 open on reload owns the scroll position itself.
+    if (readUiState().ratioOpen) return;
+    const target = readUiState().scrollByView?.[view] ?? 0;
+    if (target <= 0) return;
+    restoringScrollRef.current = true;
+    const cancel = restoreScrollPosition(target, mainScroller, () => {
+      restoringScrollRef.current = false;
+      restoreCancelRef.current = null;
+    });
+    restoreCancelRef.current = cancel;
+    return cancel;
+    // Mount only: `view` here is the restored initial tab.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Continuously remember the main scroller's position per tab
+  // (throttled), plus a final save when the page is hidden/unloaded.
+  // While 比值总览 is open it owns the main scroller (in flow,
+  // 2026-12-30) and saves its own position — never overwrite the
+  // workbench position behind it with overview offsets.
+  useEffect(() => {
+    let scroller: HTMLElement | null = null;
+    let timer: number | null = null;
+    const saveNow = () => {
+      if (timer !== null) { window.clearTimeout(timer); timer = null; }
+      if (restoringScrollRef.current) return;
+      if (viewRef.current === "workbench" && readUiState().ratioOpen) return;
+      scroller ??= mainScroller();
+      saveViewScroll(viewRef.current, scroller ? scroller.scrollTop : window.scrollY);
+    };
+    const onScroll = (e: Event) => {
+      scroller ??= mainScroller();
+      if (e.target !== scroller && e.target !== document) return;
+      if (restoringScrollRef.current || timer !== null) return;
+      timer = window.setTimeout(saveNow, 120);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") saveNow();
+    };
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", saveNow);
+    return () => {
+      document.removeEventListener("scroll", onScroll, true);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", saveNow);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, []);
+
   // Module switch lands at the top of the new module. The page's real
   // scroller is the SDK's [data-generated-space-root] container (fixed,
   // overflow:auto) — window.scrollTo alone never moved it, so the old
   // scroll position survived every switch. Set scrollTop directly:
-  // instant, no smooth animation.
+  // instant, no smooth animation. Skipped on mount, where the restore
+  // effect above owns the position instead.
+  const prevViewRef = useRef(view);
   useEffect(() => {
+    if (prevViewRef.current === view) return;
+    prevViewRef.current = view;
     window.scrollTo({ top: 0 });
-    const scroller = document.querySelector("[data-generated-space-root]");
+    const scroller = mainScroller();
     if (scroller) scroller.scrollTop = 0;
+    saveViewScroll(view, 0);
   }, [view]);
 
   const data = dash.data;
@@ -6478,9 +6766,6 @@ export function App() {
   // + marquee ticker, test-build values); every other tab renders
   // the console shell exactly as before.
   const isWb = view === "workbench";
-  const wbMarkets = liveQ.data?.markets;
-  const wbAnyOpen = Boolean(wbMarkets && (wbMarkets.cn || wbMarkets.hk || wbMarkets.us || wbMarkets.futures));
-  const wbUpdatedAt = liveQ.data?.fetchedAt || data?.updatedAt || "";
   // Overscroll / safe-area ground follows the active shell.
   useEffect(() => {
     document.documentElement.style.background = isWb
@@ -6510,29 +6795,7 @@ export function App() {
                       市场数据总览
                     </h1>
                     <div className="whitespace-nowrap text-[12.5px] text-[var(--faint)]">
-                      {wbUpdatedAt ? (
-                        <>
-                          数据更新于{" "}
-                          <span
-                            className="wb1-num text-[var(--dim)]"
-                            title={new Date(wbUpdatedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}
-                          >
-                            {new Date(wbUpdatedAt).toLocaleString("zh-CN", {
-                              timeZone: "Asia/Shanghai",
-                              month: "2-digit",
-                              day: "2-digit",
-                              hour: "2-digit",
-                              minute: "2-digit",
-                              second: "2-digit",
-                              hour12: false,
-                            })}
-                          </span>
-                          {" · "}
-                          {wbAnyOpen ? "盘中实时" : "最近报价"}
-                        </>
-                      ) : (
-                        "数据载入中…"
-                      )}
+                      <WbMastheadStatus fallbackUpdatedAt={data?.updatedAt || ""} />
                     </div>
                   </div>
                   <ThemeToggle theme={theme} onChange={changeTheme} variant="wb1" />
@@ -6550,9 +6813,9 @@ export function App() {
                       <button
                         key={n.id}
                         type="button"
-                        onClick={() => setView(n.id)}
+                        onClick={() => changeView(n.id)}
                         aria-current={view === n.id ? "page" : undefined}
-                        className={`relative flex-[1_0_auto] whitespace-nowrap rounded-xl px-3.5 py-2 text-sm transition-all duration-300 max-[640px]:px-3 max-[640px]:text-[13.5px] ${
+                        className={`relative flex-[1_0_auto] whitespace-nowrap rounded-xl px-3.5 py-2 text-sm transition-colors duration-200 max-[640px]:px-3 max-[640px]:text-[13.5px] ${
                           view === n.id
                             ? "bg-[var(--surface-3)] font-semibold text-[var(--text)] shadow-[inset_0_0_0_1px_var(--wb1-line),0_3px_10px_rgb(0_0_0/0.14)]"
                             : "text-[var(--dim)] hover:text-[var(--text)]"
@@ -6574,16 +6837,12 @@ export function App() {
         </>
       ) : (
 
-      <header className="sticky top-0 z-20 border-b border-[var(--border-soft)] bg-[var(--bg)]/85 pt-safe shadow-[var(--shadow-header)] backdrop-blur-xl">
+      <header className="sticky top-0 z-20 border-b border-[var(--border-soft)] bg-[var(--bg)]/95 pt-safe shadow-[var(--shadow-header)]">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="min-w-0">
             <div className="flex items-center gap-2 truncate text-[15px] font-semibold tracking-tight text-[var(--text)]"><span aria-hidden className="h-4 w-[3px] shrink-0 rounded-full bg-[var(--accent)]" />市场数据总览</div>
             <div className="mt-0.5 truncate pl-[11px] text-[11px] text-[var(--faint)]">
-              {data?.updatedAt
-                ? `数据更新于 ${new Date(data.updatedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}`
-                : liveQ.data?.fetchedAt
-                  ? `实时报价更新于 ${new Date(liveQ.data.fetchedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}`
-                  : "数据载入中…"}
+              <ConsoleUpdatedText dataUpdatedAt={data?.updatedAt || ""} />
             </div>
           </div>
           {/* Desktop keeps the wide 刷新数据 button here; on phones the
@@ -6623,7 +6882,7 @@ export function App() {
             <select
               aria-label="模块导航"
               value={view}
-              onChange={(e) => setView(e.target.value as View)}
+              onChange={(e) => changeView(e.target.value as View)}
               className="w-full appearance-none rounded-full border border-[var(--gold)]/35 bg-[var(--gold)]/12 py-2.5 pl-4 pr-10 text-sm font-semibold text-[var(--accent-strong)]"
             >
               {NAV.map((n) => (
@@ -6670,7 +6929,7 @@ export function App() {
             <button
               key={n.id}
               type="button"
-              onClick={() => setView(n.id)}
+              onClick={() => changeView(n.id)}
               aria-current={view === n.id ? "page" : undefined}
               className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs transition-colors ${
                 view === n.id
@@ -6865,6 +7124,8 @@ export function App() {
             不再被 ~900KB 载荷堵在整页等待（用户截图的原状）。 */}
         {view === "workbench" ? (
           <WorkbenchView />
+        ) : view === "admin" ? (
+          <AdminView />
         ) : view === "methods" ? (
           <>
             <MethodLibrary stages={data?.stages} />
@@ -6897,46 +7158,12 @@ export function App() {
                 <section aria-label="五大资产快照">
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
                     {data.hero.map((h, hi) => (
-                      <div key={h.key} className={`${hi === data.hero.length - 1 && data.hero.length % 2 === 1 ? "col-span-2 " : ""}rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 sm:col-span-1`}>
-                        <div className="truncate text-xs text-[var(--dim)]">{h.name}</div>
-                        <div className="mt-1 font-serif-sc text-xl font-bold leading-none tracking-tight text-[var(--text)]">
-                          {fmt(h.value, h.decimals)}
-                          <span className="ml-0.5 text-xs font-normal text-[var(--dim)]">{h.unit}</span>
-                        </div>
-                        <div className="mt-1.5 text-xs">
-                          {h.key === "cn10y" ? (
-                            <span className={h.changePct != null ? moveColor(h.changePct) : ""}>
-                              {h.changePct != null ? `${signed(h.changePct, 1)} bp` : ""} · {h.date}
-                            </span>
-                          ) : (
-                            <span className={h.changePct != null ? moveColor(h.changePct) : "text-[var(--dim)]"}>
-                              {h.changePct != null ? `${signed(h.changePct, 2)}%` : "—"}{" "}
-                              <span className="text-[var(--dim)]">· {h.date}</span>
-                            </span>
-                          )}
-                        </div>
-                        {h.partial ? (
-                          <div className="mt-1">
-                            <span className="inline-block rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-[11px] font-medium leading-tight text-[var(--gold)]">
-                              盘中快照，未收盘
-                            </span>
-                          </div>
-                        ) : null}
-                        {h.percentile != null ? (
-                          <div className="mt-2">
-                            <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--dim)]">
-                              <span>{h.invert ? "历史百分位" : "价格历史位置"} {h.percentile}</span>
-                              <LabelChip label={h.label} invert={h.invert} />
-                            </div>
-                            <PctBar percentile={h.percentile} height="h-1.5" invert={h.invert} />
-                            <div className="mt-1 text-[11px] leading-snug text-[var(--dim)]">
-                              {h.count != null ? `${winOpt.label} · 样本 ${h.count} 个交易日` : "样本天数暂无"}
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="mt-2 text-[11px] leading-snug text-[var(--dim)]">样本天数暂无</div>
-                        )}
-                      </div>
+                      <HeroCard
+                        key={h.key}
+                        h={h}
+                        winLabelText={winOpt.label}
+                        wide={hi === data.hero.length - 1 && data.hero.length % 2 === 1}
+                      />
                     ))}
                   </div>
                   {data.refreshStatus !== "ok" && data.refreshDetail ? (
@@ -6956,7 +7183,7 @@ export function App() {
                     <h2 className="font-serif-sc text-xl font-black text-[var(--text)]">杠杆温度</h2>
                     <div className="mt-2 grid gap-3 sm:grid-cols-2">
                       {data.marginCn ? (
-                        <button type="button" onClick={() => setView("cn")} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left">
+                        <button type="button" onClick={() => changeView("cn")} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left">
                           <div className="flex items-baseline justify-between gap-2">
                             <span className="truncate text-xs text-[var(--dim)]">融资余额（沪 + 深）· A股杠杆存量</span>
                             <span className="shrink-0 text-xs text-[var(--dim)]">{data.marginCn.date}</span>
@@ -6985,7 +7212,7 @@ export function App() {
                         </button>
                       ) : null}
                       {data.marginUs ? (
-                        <button type="button" onClick={() => setView("us")} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left">
+                        <button type="button" onClick={() => changeView("us")} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left">
                           <div className="flex items-baseline justify-between gap-2">
                             <span className="truncate text-xs text-[var(--dim)]">保证金负债（FINRA）· 美股杠杆存量</span>
                             <span className="shrink-0 text-xs text-[var(--dim)]">{data.marginUs.month} · 月度</span>
@@ -7024,7 +7251,7 @@ export function App() {
                 {data.fearGreed ? (
                   <section aria-label="市场情绪" className="mt-6">
                     <h2 className="font-serif-sc text-xl font-black text-[var(--text)]">市场情绪</h2>
-                    <button type="button" onClick={() => setView("us")} className="mt-2 block w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left sm:max-w-md">
+                    <button type="button" onClick={() => changeView("us")} className="mt-2 block w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left sm:max-w-md">
                       <div className="flex items-baseline justify-between gap-2">
                         <span className="min-w-0 text-xs leading-snug text-[var(--dim)]">恐惧与贪婪指数（CNN）· 美股情绪温度计</span>
                         <span className="shrink-0 text-xs text-[var(--dim)]">{data.fearGreed.updatedBj} 北京时间</span>
@@ -7066,7 +7293,7 @@ export function App() {
                   <section aria-label="决策信号速览" className="mt-6">
                     <div className="flex items-baseline justify-between gap-2">
                       <h2 className="font-serif-sc text-xl font-black text-[var(--text)]">决策信号速览</h2>
-                      <button type="button" onClick={() => setView("signals")} className="shrink-0 py-1 text-xs text-[var(--accent)]">全部信号与依据 →</button>
+                      <button type="button" onClick={() => changeView("signals")} className="shrink-0 py-1 text-xs text-[var(--accent)]">全部信号与依据 →</button>
                     </div>
                     <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-4">
                       {data.signals.map((s) =>
@@ -7074,7 +7301,7 @@ export function App() {
                           <button
                             key={s.key}
                             type="button"
-                            onClick={() => setView("signals")}
+                            onClick={() => changeView("signals")}
                             aria-label={`${s.name}：数据未到，点开看缺失原因`}
                             className="rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-2)]/60 px-2 py-1 text-left text-[11px] leading-[15px] text-[var(--dim)]"
                           >
@@ -7084,7 +7311,7 @@ export function App() {
                           <button
                             key={s.key}
                             type="button"
-                            onClick={() => setView("signals")}
+                            onClick={() => changeView("signals")}
                             className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-left text-[11px] leading-[15px] text-[var(--text)]"
                           >
                             {s.name}：<span className={toneTextClass(s.tone)}>{s.verdict}</span>
@@ -7114,7 +7341,7 @@ export function App() {
                   <section aria-label="近期大事" className="mt-6">
                     <div className="flex items-baseline justify-between gap-2">
                       <h2 className="font-serif-sc text-xl font-black text-[var(--text)]">近期大事</h2>
-                      <button type="button" onClick={() => setView("calendar")} className="shrink-0 py-1 text-xs text-[var(--accent)]">未来 1–3 个月日历 →</button>
+                      <button type="button" onClick={() => changeView("calendar")} className="shrink-0 py-1 text-xs text-[var(--accent)]">未来 1–3 个月日历 →</button>
                     </div>
                     <div className="mt-2 grid gap-2">
                       {data.calendar.events
@@ -7124,7 +7351,7 @@ export function App() {
                           <button
                             key={`${e.date}-${e.title}`}
                             type="button"
-                            onClick={() => setView("calendar")}
+                            onClick={() => changeView("calendar")}
                             className="flex items-baseline gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] px-3.5 py-2.5 text-left"
                           >
                             <span className="shrink-0 text-xs font-medium text-[var(--accent)]">{e.date.slice(5)}</span>
@@ -7146,7 +7373,7 @@ export function App() {
                       <button
                         key={mod.id}
                         type="button"
-                        onClick={() => setView(mod.id)}
+                        onClick={() => changeView(mod.id)}
                         className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4 text-left"
                       >
                         <div className="flex items-baseline justify-between gap-2">
@@ -7240,7 +7467,7 @@ export function App() {
             ) : null}
 
             {view === "chronicle" ? (
-              <ChronicleView data={chronQ.data} stages={data.stages} goView={setView} />
+              <ChronicleView data={chronQ.data} stages={data.stages} goView={changeView} />
             ) : null}
 
             {view === "bonds" ? <BondsModule data={data} goMethod={goMethod} /> : null}
